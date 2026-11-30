@@ -1,0 +1,15 @@
+<launch>
+    <!-- LTV-MPC with the original local planner (spline_planner + state_machine) and perception.
+         Replaces controller_manager in head_to_head_launch.xml; needs only the distributed race_stack. -->
+    <include file="$(find-pkg-share state_machine)/launch/state_machine_launch.xml">
+        <arg name="mode" value="head_to_head"/>
+    </include>
+    <include file="$(find-pkg-share spline_planner)/launch/spline_planner_launch.xml" />
+    <include file="$(find-pkg-share perception)/launch/perception_launch.xml">
+        <arg name="param_file" value="$(find-pkg-share stack_master)/config/opponent_tracker_params.yaml" />
+    </include>
+    <include file="$(find-pkg-share perception_cpp)/launch/perception_launch.xml">
+        <arg name="param_file" value="$(find-pkg-share stack_master)/config/opponent_tracker_params_cpp.yaml" />
+    </include>
+    <include file="$(find-pkg-share ltv_mpc_controller)/launch/ltv_mpc_launch.xml" />
+</launch>
