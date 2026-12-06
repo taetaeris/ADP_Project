@@ -17,6 +17,19 @@ Kinematic bicycle linearised around the reference (v_r, kappa_r):
   delta' = omega
 Reference: Kong et al., "Kinematic and Dynamic Vehicle Models for Autonomous Driving Control
 Design", IEEE IV 2015; lecture week 4 (kinematic MPC, linearisation, QP).
+
+Robustness additions (measured on Berlin with 4 static obstacles):
+  * Reference switch blending: in OVERTAKE the planner re-plans and the path jumps sideways by up to
+    0.6 m between two messages. The jump in (e_y, e_psi) is stored as an offset that decays with
+    time constant blend_tau, so the controller moves to the new path smoothly instead of slamming
+    the steering.
+  * Track corridor: soft constraints on the predicted lateral position, taken from the track bounds
+    of /global_waypoints (OT waypoints carry no bounds), with a slack variable per step.
+  * Large-error guard: when the pose and the path disagree a lot (start-up, relocalisation) the
+    linearisation is invalid, so the car is not allowed to accelerate (it is not braked hard either).
+  * QP failure fallback: Stanley steering at low speed instead of coasting to a standstill.
+  * TRAILING gap control: PP/MAP slow down behind the obstacle ahead when the state machine is in
+    TRAILING (no safe overtaking path); without it the MPC drove into the obstacle at raceline speed.
 """
 import time
 
@@ -30,8 +43,9 @@ from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallb
 from rclpy.executors import MultiThreadedExecutor
 
 from ackermann_msgs.msg import AckermannDriveStamped
-from f110_msgs.msg import WpntArray
+from f110_msgs.msg import ObstacleArray, WpntArray
 from geometry_msgs.msg import Point, PoseStamped
+from rcl_interfaces.msg import SetParametersResult
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Float32, String
 from visualization_msgs.msg import Marker
@@ -69,10 +83,35 @@ class LTVMPC(Node):
             'r_omega': 0.3,
             'r_a': 0.02,
             'cmd_speed_step': 2,     # predicted step whose speed is sent as command
+            # reference switch blending
+            'blend_tau': 0.15,       # decay time constant of the switch offset [s] (0 disables)
+            'blend_min': 0.03,       # jumps of e_y below this [m] are taken as they are
+            'blend_max': 0.8,        # offset is clipped to this [m]; larger jumps are not blended
+            'jump_dist': 0.5,        # pose moving more than this in one cycle = relocalisation [m]
+            # track corridor (soft)
+            'corridor': True,
+            'wall_clearance': 0.24,  # half car width 0.155 + margin [m]
+            'rho_q': 2000.0,         # quadratic slack weight
+            'rho_l': 200.0,          # linear slack weight
+            # large-error guard
+            'guard_epsi': 0.6,       # [rad]
+            'guard_ey': 0.8,         # [m]
+            'guard_speed': 1.5,      # no acceleration above max(this, current speed) while active [m/s]
+            # fallback when the QP has no solution
+            'fallback_k': 1.0,       # Stanley gain
+            'fallback_speed': 0.8,   # [m/s]
+            # TRAILING gap control, same law and gains as controller/pp.py (config/SIM/l1_params.yaml)
+            'trailing': True,        # False: ignore TRAILING (old behaviour, drives into the obstacle)
+            'trailing_gap': 1.5,     # [m], s distance to the obstacle centre
+            'trailing_p_gain': 0.5,
+            'trailing_i_gain': 0.001,
+            'trailing_d_gain': 0.2,
+            'blind_trailing_speed': 1.5,
         }
         for k, v in p.items():
             self.declare_parameter(k, v)
         self.P = {k: self.get_parameter(k).value for k in p}
+        self.add_on_set_parameters_callback(self._on_params)   # live tuning with `ros2 param set`
 
         self.pose = None
         self.speed = 0.0
@@ -82,6 +121,13 @@ class LTVMPC(Node):
         self.last_time = None
         self._ref_new = None
         self.ref = None
+        self.off_y = 0.0
+        self.off_psi = 0.0
+        self.last_xy = None
+        self.gb = None
+        self.sm_state = ''
+        self.obstacles = []
+        self.i_gap = 0.0
 
         q = QoSProfile(depth=10)
         q1 = QoSProfile(depth=1)
@@ -92,6 +138,11 @@ class LTVMPC(Node):
         self.create_subscription(PoseStamped, '/car_state/pose', self.pose_cb, q1, callback_group=self.cb_subs)
         self.create_subscription(Odometry, '/car_state/odom', self.odom_cb, q1, callback_group=self.cb_subs)
         self.create_subscription(WpntArray, '/local_waypoints', self.ref_cb, q1, callback_group=self.cb_subs)
+        self.create_subscription(WpntArray, '/global_waypoints', self.gb_cb, q1, callback_group=self.cb_subs)
+        self.create_subscription(String, '/state', self.state_cb, q1, callback_group=self.cb_subs)
+        self.create_subscription(ObstacleArray, '/perception/obstacles', self.obs_cb, q1, callback_group=self.cb_subs)
+        # no /car_state/frenet/odom subscription: the ego s comes from the local path (s_m) and the speed
+        # from odom; an extra high-rate callback raised the loop time past the 20 ms period (tested)
         self.drive_pub = self.create_publisher(AckermannDriveStamped, '/drive', q)
         self.lat_pub = self.create_publisher(Float32, '/ltv_mpc/latency', q)
         self.dbg_pub = self.create_publisher(String, '/ltv_mpc/debug', q)
@@ -100,11 +151,55 @@ class LTVMPC(Node):
         self.get_logger().info(f'LTV-MPC started (N={self.P["N"]}, dt={self.P["dt"]})')
 
     # ---------------- callbacks ----------------
+    def _on_params(self, params):
+        for prm in params:
+            if prm.name in self.P:
+                self.P[prm.name] = prm.value
+        return SetParametersResult(successful=True)
+
     def pose_cb(self, msg):
         self.pose = (msg.pose.position.x, msg.pose.position.y, yaw_from_quat(msg.pose.orientation))
 
     def odom_cb(self, msg):
         self.speed = float(msg.twist.twist.linear.x)
+
+    def state_cb(self, msg):
+        self.sm_state = msg.data
+
+    def obs_cb(self, msg):
+        self.obstacles = msg.obstacles
+
+    def _trailing_speed(self, el, ref, s0, v):
+        """Speed cap in TRAILING: PID on the s gap to the closest obstacle ahead (as in controller/pp.py)."""
+        P = self.P
+        if not P['trailing'] or not self.sm_state.endswith('TRAILING') or not self.obstacles or self.gb is None:
+            self.i_gap = 0.0
+            return float('inf'), None
+        L = self.gb['len']
+        sg = ref['s_gb']
+        sg = sg[0] + np.concatenate([[0.0], np.cumsum((np.diff(sg) + 0.5 * L) % L - 0.5 * L)])
+        ego_s, ego_vs = float(np.interp(s0, ref['s'], sg)) % L, v
+        opp = min(self.obstacles, key=lambda o: (o.s_start - ego_s) % L)
+        gap = (opp.s_center - ego_s) % L
+        err = P['trailing_gap'] - gap
+        self.i_gap = float(np.clip(self.i_gap + err * el, -10.0, 10.0))
+        cmd = opp.vs - P['trailing_p_gain'] * err - P['trailing_i_gain'] * self.i_gap \
+            - P['trailing_d_gain'] * (ego_vs - opp.vs)
+        cmd = max(cmd, 0.0)
+        if not opp.is_visible and gap > P['trailing_gap']:
+            cmd = max(P['blind_trailing_speed'], cmd)
+        return float(cmd), float(gap)
+
+    def gb_cb(self, msg):
+        if len(msg.wpnts) < 3:
+            return
+        s = np.array([w.s_m for w in msg.wpnts])
+        self.gb = {
+            's': s,
+            'len': float(s[-1] + (s[-1] - s[-2])),
+            'dl': np.array([w.d_left for w in msg.wpnts]),
+            'dr': np.array([w.d_right for w in msg.wpnts]),
+        }
 
     def ref_cb(self, msg):
         if len(msg.wpnts) < 3:
@@ -115,7 +210,9 @@ class LTVMPC(Node):
         psi = np.unwrap(np.array([w.psi_rad for w in msg.wpnts]))
         kap = np.array([w.kappa_radpm for w in msg.wpnts])
         v = np.array([w.vx_mps for w in msg.wpnts])
-        self._ref_new = {'xy': xy, 's': s, 'psi': psi, 'kappa': kap, 'v': v}
+        s_gb = np.array([w.s_m for w in msg.wpnts])
+        d_gb = np.array([w.d_m for w in msg.wpnts])
+        self._ref_new = {'xy': xy, 's': s, 'psi': psi, 'kappa': kap, 'v': v, 's_gb': s_gb, 'd_gb': d_gb}
 
     # ---------------- helpers ----------------
     def _project(self, ref, x, y):
@@ -131,12 +228,42 @@ class LTVMPC(Node):
         e_y = float((t[0] * (y - a[1]) - t[1] * (x - a[0])) / L)
         return s, e_y
 
-    def _build_and_solve(self, x0, vr, vlin, kr):
-        """Assemble the QP (OSQP form 0.5 z'Pz + q'z, l <= Az <= u) and solve it."""
+    def _errors(self, ref, x, y, yaw):
+        s0, e_y = self._project(ref, x, y)
+        e_psi = float(wrap(yaw - float(np.interp(s0, ref['s'], ref['psi']))))
+        return s0, e_y, e_psi
+
+    def _corridor(self, ref, s_h):
+        """Bounds on the lateral error to the path at arc lengths s_h, from the global track bounds."""
+        gb = self.gb
+        if gb is None or not self.P['corridor']:
+            return None
+        # global s of the local points, unwrapped across the start line
+        L = gb['len']
+        sg = ref['s_gb']
+        sg = sg[0] + np.concatenate([[0.0], np.cumsum((np.diff(sg) + 0.5 * L) % L - 0.5 * L)])
+        s_glob = np.interp(s_h, ref['s'], sg) % L
+        d_ref = np.interp(s_h, ref['s'], ref['d_gb'])
+        dl = np.interp(s_glob, gb['s'], gb['dl'], period=L)
+        dr = np.interp(s_glob, gb['s'], gb['dr'], period=L)
+        c = self.P['wall_clearance']
+        ub = dl - d_ref - c
+        lb = -(dr + d_ref) + c
+        bad = ub < lb                     # track narrower than the car: aim for the middle
+        mid = 0.5 * (ub + lb)
+        ub[bad], lb[bad] = mid[bad], mid[bad]
+        return lb, ub
+
+    def _build_and_solve(self, x0, vr, vlin, kr, dt, bounds):
+        """Assemble the QP (OSQP form 0.5 z'Pz + q'z, l <= Az <= u) and solve it.
+
+        z = [x_0..x_N, u_0..u_{N-1}, sigma_1..sigma_N]; sigma are corridor slacks (zero if no corridor).
+        """
         P_, nx, nu = self.P, self.NX, self.NU
-        N, dt, L = int(P_['N']), P_['dt'], P_['wheelbase']
+        N, L = int(P_['N']), P_['wheelbase']
         nX, nU = nx * (N + 1), nu * N
-        nz = nX + nU
+        nS = N if bounds is not None else 0
+        nz = nX + nU + nS
         dr = np.arctan(L * kr)                       # steering feed-forward along the horizon
         b = vlin / (L * np.cos(dr) ** 2)
 
@@ -156,6 +283,9 @@ class LTVMPC(Node):
             o = nX + nu * k
             Pd[o] = 2 * P_['r_omega']
             Pd[o + 1] = 2 * P_['r_a']
+        if nS:
+            Pd[nX + nU:] = 2 * P_['rho_q']
+            qv[nX + nU:] = P_['rho_l']
         Pm = sp.diags(Pd, format='csc')
 
         # dynamics (equality) rows
@@ -177,7 +307,7 @@ class LTVMPC(Node):
             rows += [r0 + 3, r0 + 3, r0 + 3]; cols += [xk1 + 3, xk + 3, uk]; vals += [1.0, -1.0, -dt]
         Aeq = sp.csc_matrix((vals, (rows, cols)), shape=(nX, nz))
 
-        # bounds: steering angle on predicted states, steering rate and acceleration on inputs
+        # bounds: steering angle on predicted states, steering rate and acceleration on inputs, slack >= 0
         Ain = sp.eye(nz, format='csc')
         lo = np.full(nz, -np.inf)
         hi = np.full(nz, np.inf)
@@ -189,10 +319,24 @@ class LTVMPC(Node):
             o = nX + nu * k
             lo[o], hi[o] = -P_['sv_max'], P_['sv_max']
             lo[o + 1], hi[o + 1] = -P_['a_dec'], a_acc[k]
+        if nS:
+            lo[nX + nU:] = 0.0
 
-        A = sp.vstack([Aeq, Ain], format='csc')
-        l = np.concatenate([leq, lo])
-        u = np.concatenate([leq, hi])
+        blocks, l_parts, u_parts = [Aeq, Ain], [leq, lo], [leq, hi]
+        if nS:
+            # corridor: e_y_k - sigma_k <= ub_k  and  e_y_k + sigma_k >= lb_k   (k = 1..N)
+            lb, ub = bounds
+            r, c, v = [], [], []
+            for k in range(N):
+                ey, sg = nx * (k + 1), nX + nU + k
+                r += [k, k, N + k, N + k]; c += [ey, sg, ey, sg]; v += [1.0, -1.0, 1.0, 1.0]
+            blocks.append(sp.csc_matrix((v, (r, c)), shape=(2 * N, nz)))
+            l_parts.append(np.concatenate([np.full(N, -np.inf), lb]))
+            u_parts.append(np.concatenate([ub, np.full(N, np.inf)]))
+
+        A = sp.vstack(blocks, format='csc')
+        l = np.concatenate(l_parts)
+        u = np.concatenate(u_parts)
         solver = osqp.OSQP()
         solver.setup(Pm, qv, A, l, u, verbose=False, warm_start=True, polish=False,
                      eps_abs=1e-4, eps_rel=1e-4, max_iter=4000)
@@ -200,22 +344,21 @@ class LTVMPC(Node):
         ok = res.info.status in ('solved', 'solved inaccurate')
         if not ok or res.x is None:
             return None
-        return res.x[:nX].reshape(N + 1, nx), res.x[nX:].reshape(N, nu)
+        slack = float(np.max(res.x[nX + nU:])) if nS else 0.0
+        return res.x[:nX].reshape(N + 1, nx), res.x[nX:nX + nU].reshape(N, nu), slack
 
     # ---------------- main loop ----------------
     def loop(self):
         P = self.P
-        if self._ref_new is not None:
-            self.ref = self._ref_new
-        if self.pose is None or self.ref is None:
+        if self.pose is None or (self.ref is None and self._ref_new is None):
             return
         tic = time.perf_counter()
         now = time.time()
+        el = 0.0
         if self.last_time is not None:
             el = now - self.last_time
             self.delta += float(np.clip(self.last_steer - self.delta, -P['sv_max'] * el, P['sv_max'] * el))
-        ref = self.ref
-        L, dt, N = P['wheelbase'], P['dt'], int(P['N'])
+        L, N = P['wheelbase'], int(P['N'])
 
         # compensate the delay: predict where the car will be when the command takes effect
         x, y, yaw = self.pose
@@ -226,33 +369,87 @@ class LTVMPC(Node):
         y += v * np.sin(yaw) * tau
         yaw += v * np.tan(d_tau) / L * tau
 
-        s0, e_y = self._project(ref, x, y)
-        psi_r = float(np.interp(s0, ref['s'], ref['psi']))
-        e_psi = float(wrap(yaw - psi_r))
+        # decay the switch offset, then absorb the jump of a newly arrived path into it
+        btau = P['blend_tau']
+        if btau > 0.0:
+            k_dec = float(np.exp(-el / btau))
+            self.off_y *= k_dec
+            self.off_psi *= k_dec
+        bmax = P['blend_max']
+        # a pose jump (relocalisation, /initialpose) is not a path switch: drop the offset instead of
+        # blending, otherwise the stale offset shifts the corridor and pushes the car into the wall (tested)
+        jumped = self.last_xy is not None and np.hypot(x - self.last_xy[0], y - self.last_xy[1]) > P['jump_dist']
+        self.last_xy = (x, y)
+        if jumped:
+            self.off_y = self.off_psi = 0.0
+        new = self._ref_new
+        if new is not None and new is not self.ref:
+            if self.ref is not None and btau > 0.0 and not jumped:
+                _, ey_old, epsi_old = self._errors(self.ref, x, y, yaw)
+                _, ey_new, epsi_new = self._errors(new, x, y, yaw)
+                jump = ey_new - ey_old
+                if abs(jump) > bmax:          # not a re-plan of the same manoeuvre: take the new path as is
+                    self.off_y = self.off_psi = 0.0
+                elif abs(jump) > P['blend_min']:
+                    self.off_y += jump
+                    self.off_psi += float(wrap(epsi_new - epsi_old))
+            self.ref = new
+        self.off_y = float(np.clip(self.off_y, -bmax, bmax))
+        self.off_psi = float(np.clip(self.off_psi, -0.5, 0.5))
+        ref = self.ref
+
+        s0, e_y, e_psi = self._errors(ref, x, y, yaw)
+        guard = abs(e_psi) > P['guard_epsi'] or abs(e_y) > P['guard_ey']
+
+        # dt stays fixed: the command is the steering one step ahead (X[1,3]), so shrinking dt to fit
+        # the local path slowed the steering response and made the car weave into the wall (tested)
+        dt = P['dt']
+        v_trail, gap = self._trailing_speed(el, ref, s0, v)
 
         # reference along the horizon: advance by the speed the car can actually reach
         vr = np.zeros(N)
         kr = np.zeros(N)
         vlin = np.zeros(N)
+        s_h = np.zeros(N)
         s, vp = s0, max(v, 0.3)
         for k in range(N):
-            vr[k] = float(np.interp(s, ref['s'], ref['v']))
+            vr[k] = min(float(np.interp(s, ref['s'], ref['v'])), v_trail)
             kr[k] = float(np.interp(s, ref['s'], ref['kappa']))
             vlin[k] = max(vp, 0.5)
             vp = float(np.clip(vr[k], vp - P['a_dec'] * dt, vp + P['a_max'] * dt))
             s += vp * dt
+            s_h[k] = s
 
-        x0 = np.array([e_y, e_psi, v, d_tau])
-        sol = self._build_and_solve(x0, vr, vlin, kr)
+        # the controller tracks the blended path: e_y - off; the corridor is on the real e_y
+        off_k = self.off_y * np.exp(-dt * np.arange(1, N + 1) / btau) if btau > 0.0 else np.zeros(N)
+        bounds = self._corridor(ref, s_h)
+        if bounds is not None:
+            bounds = (bounds[0] - off_k, bounds[1] - off_k)
+
+        x0 = np.array([e_y - self.off_y, e_psi - self.off_psi, v, d_tau])
+        sol = self._build_and_solve(x0, vr, vlin, kr, dt, bounds)
+        slack = 0.0
         if sol is None:
-            steer = self.last_steer
-            speed = 0.9 * self.last_speed
+            # no QP solution (typically |e_psi| far outside the linearisation): steer back with a
+            # Stanley law at low speed instead of decaying the speed to a standstill (tested: the car
+            # stayed parked facing backwards with the old fallback)
+            steer = float(np.clip(-(e_psi + np.arctan2(P['fallback_k'] * e_y, v + 1.0)),
+                                  -P['steer_max'], P['steer_max']))
+            speed = float(min(max(0.9 * self.last_speed, P['fallback_speed']), P['guard_speed']))
             status = 'fail'
         else:
-            X, U = sol
+            X, U, slack = sol
             steer = float(np.clip(X[1, 3], -P['steer_max'], P['steer_max']))
             speed = float(max(X[min(int(P['cmd_speed_step']), N), 2], 0.0))
             status = 'ok'
+        if gap is not None:
+            speed = min(speed, v_trail)
+            status += f'+trail(gap={gap:.2f})'
+        if guard:
+            # stop accelerating, but never brake hard at speed: a 6 -> 1.5 m/s step with full steering
+            # spun the car (tested)
+            speed = min(speed, max(P['guard_speed'], v))
+            status += '+guard'
 
         msg = AckermannDriveStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -265,11 +462,12 @@ class LTVMPC(Node):
         ms = (time.perf_counter() - tic) * 1000.0
         self.lat_pub.publish(Float32(data=float(ms)))
         self.dbg_pub.publish(String(data=f'{status} e_y={e_y:+.3f} e_psi={e_psi:+.3f} v={v:.2f} '
-                                         f'vr0={vr[0]:.2f} k0={kr[0]:+.2f} cmd=({steer:+.3f},{speed:.2f}) ms={ms:.1f}'))
+                                         f'vr0={vr[0]:.2f} k0={kr[0]:+.2f} cmd=({steer:+.3f},{speed:.2f}) '
+                                         f'off={self.off_y:+.2f} dt={dt:.3f} slack={slack:.2f} ms={ms:.1f}'))
         if sol is not None:
-            self._publish_prediction(ref, s0, X, vlin)
+            self._publish_prediction(ref, s0, X, vlin, dt, off_k)
 
-    def _publish_prediction(self, ref, s0, X, vlin):
+    def _publish_prediction(self, ref, s0, X, vlin, dt, off_k):
         mk = Marker()
         mk.header.frame_id = 'map'
         mk.header.stamp = self.get_clock().now().to_msg()
@@ -280,13 +478,15 @@ class LTVMPC(Node):
         mk.color.g = 0.5
         mk.pose.orientation.w = 1.0
         s = s0
+        offs = np.concatenate([[self.off_y], off_k])
         for k in range(len(X)):
             xr = float(np.interp(s, ref['s'], ref['xy'][:, 0]))
             yr = float(np.interp(s, ref['s'], ref['xy'][:, 1]))
             pr = float(np.interp(s, ref['s'], ref['psi']))
-            mk.points.append(Point(x=xr - X[k, 0] * np.sin(pr), y=yr + X[k, 0] * np.cos(pr), z=0.08))
+            ey = X[k, 0] + offs[k]
+            mk.points.append(Point(x=xr - ey * np.sin(pr), y=yr + ey * np.cos(pr), z=0.08))
             if k < len(vlin):
-                s += vlin[k] * self.P['dt']
+                s += vlin[k] * dt
         self.mrk_pub.publish(mk)
 
 
