@@ -1,0 +1,3 @@
+<launch>
+    <node pkg="ltv_mpc_controller" exec="ltv_mpc" name="ltv_mpc" output="screen"/>
+</launch>
