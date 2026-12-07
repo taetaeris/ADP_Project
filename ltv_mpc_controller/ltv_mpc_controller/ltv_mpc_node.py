@@ -30,6 +30,15 @@ Robustness additions (measured on Berlin with 4 static obstacles):
   * QP failure fallback: Stanley steering at low speed instead of coasting to a standstill.
   * TRAILING gap control: PP/MAP slow down behind the obstacle ahead when the state machine is in
     TRAILING (no safe overtaking path); without it the MPC drove into the obstacle at raceline speed.
+
+Lap time additions (Berlin, no obstacles, gt pose):
+  * Speed command feed-forward (speed_ff): the simulator converts the speed command into an
+    acceleration a = kp * (cmd - v), so the command is v + a_plan / kp (kp measured from runs).
+    Before, the car lagged the reference speed: limit 0.8 took 10.1 s, now 9.8 s; limit 0.9 now
+    runs clean in 8.8 s (pf pose: 0.8 is the highest clean limit, 9.9 s).
+  * a_dec 6.0: harder planned braking made the pf pose drift in the braking zones.
+  * Delay compensation grows with the measured compute time, and /global_waypoints is read once:
+    runs where the loop took 20-30 ms (p95) all crashed at limit 0.9.
 """
 import time
 
@@ -73,8 +82,23 @@ class LTVMPC(Node):
             'sv_max': 3.2,
             'a_max': 9.51,
             'v_switch': 7.319,
-            'a_dec': 8.6,
+            'a_dec': 6.0,            # [m/s^2] planned braking limit; 8.6 with speed_ff made pf lose the pose in the
+                                     # hard braking zones (pf: e_y 0.4-0.8 m vs 0.3-0.4 m); 6.0 was faster too
             'delay': 0.04,           # compute + actuation delay compensated by forward prediction [s]
+            # add the compute time above delay_ref_compute (moving average) to the prediction: under
+            # CPU load the loop took 20-30 ms (p95) and every such run crashed at limit 0.9
+            'delay_adapt': True,
+            # braking-feasible reference: the raceline asks for ~7.7 m/s^2 braking at limit 0.8, more
+            # than a_dec, and the MPC (1 s horizon) started braking too late: the car entered the first
+            # corner 1-1.5 m/s too fast and hit the wall (pf, 1 of 3 runs). A backward pass over the
+            # local path caps v so it can be reached with ref_brake. 0 disables.
+            'ref_brake': 5.5,        # [m/s^2]
+            # soft start: at start-up and after a pose jump (2D Pose Estimate) the pf pose is not yet
+            # converged (errors up to 1.8 m / 0.8 rad measured against ground truth); reaching 7.5 m/s
+            # within 1.5 s crashed. The speed cap rises from soft_start_speed by soft_start_acc.
+            'soft_start_speed': 2.0, # [m/s], 0 disables
+            'soft_start_acc': 3.0,   # [m/s^2]
+            'delay_ref_compute': 0.006,  # [s] compute time already covered by 'delay'
             'q_ey': 40.0,
             'q_epsi': 8.0,
             'q_v': 2.0,
@@ -82,7 +106,26 @@ class LTVMPC(Node):
             'r_delta_ff': 1.0,       # (delta - delta_r)^2, keeps the steering near the feed-forward
             'r_omega': 0.3,
             'r_a': 0.02,
-            'cmd_speed_step': 2,     # predicted step whose speed is sent as command
+            'cmd_speed_step': 2,     # predicted step whose speed is sent as command (speed_ff False)
+            # speed command feed-forward: the simulator turns the speed command into an acceleration
+            # a = kp * (cmd - v). Sending a predicted speed (cmd_speed_step) gave much less acceleration
+            # than planned, so the car lagged the reference speed (berlin limit 0.8: 10.1 s -> 9.76 s).
+            # cmd = v + a_plan/kp gives the planned acceleration. kp measured from recorded runs
+            # (sim + ROS delay); the f1tenth_gym values 4.755 / 19.02 are too high: the car braked
+            # too little and entered the corners ~2 m/s too fast.
+            'speed_ff': True,
+            'kp_acc': 3.4,
+            'kp_brake': 7.2,
+            # lateral error integral: near the friction limit the tyres slip, which the kinematic model
+            # does not know, and the car settled 0.3-0.47 m outside the path in long fast corners
+            # (berlin s=30-48, limit 0.9). I' = ki*e_y - I/leak, the MPC then aims at -I.
+            # Off by default: at limit 0.9 it halved the offset (0.43 -> 0.18 m) but not the lap time, and
+            # the integral carried into the next corner (2 wall hits in 1 of 2 runs). Try ki 2.0.
+            'ey_int_ki': 0.0,        # [1/s], 0 disables
+            'ey_int_leak': 1.0,      # [s]
+            'ey_int_max': 0.3,       # [m]
+            'ey_int_vmin': 4.0,      # [m/s] integrate only above this speed (slip is a high-speed effect;
+                                     # integrating at standstill wound up and steered the car into the wall)
             # reference switch blending
             'blend_tau': 0.15,       # decay time constant of the switch offset [s] (0 disables)
             'blend_min': 0.03,       # jumps of e_y below this [m] are taken as they are
@@ -124,6 +167,9 @@ class LTVMPC(Node):
         self.off_y = 0.0
         self.off_psi = 0.0
         self.last_xy = None
+        self.i_ey = 0.0
+        self.compute_ema = 0.0
+        self.t_start = None          # set on the first control cycle and on every pose jump
         self.gb = None
         self.sm_state = ''
         self.obstacles = []
@@ -138,7 +184,8 @@ class LTVMPC(Node):
         self.create_subscription(PoseStamped, '/car_state/pose', self.pose_cb, q1, callback_group=self.cb_subs)
         self.create_subscription(Odometry, '/car_state/odom', self.odom_cb, q1, callback_group=self.cb_subs)
         self.create_subscription(WpntArray, '/local_waypoints', self.ref_cb, q1, callback_group=self.cb_subs)
-        self.create_subscription(WpntArray, '/global_waypoints', self.gb_cb, q1, callback_group=self.cb_subs)
+        self.gb_sub = self.create_subscription(WpntArray, '/global_waypoints', self.gb_cb, q1,
+                                               callback_group=self.cb_subs)
         self.create_subscription(String, '/state', self.state_cb, q1, callback_group=self.cb_subs)
         self.create_subscription(ObstacleArray, '/perception/obstacles', self.obs_cb, q1, callback_group=self.cb_subs)
         # no /car_state/frenet/odom subscription: the ego s comes from the local path (s_m) and the speed
@@ -200,6 +247,11 @@ class LTVMPC(Node):
             'dl': np.array([w.d_left for w in msg.wpnts]),
             'dr': np.array([w.d_right for w in msg.wpnts]),
         }
+        # the global path is static: unsubscribe. Deserialising ~500 waypoints at 2 Hz held the GIL for
+        # milliseconds and delayed the control loop.
+        if self.gb_sub is not None:
+            self.destroy_subscription(self.gb_sub)
+            self.gb_sub = None
 
     def ref_cb(self, msg):
         if len(msg.wpnts) < 3:
@@ -210,6 +262,11 @@ class LTVMPC(Node):
         psi = np.unwrap(np.array([w.psi_rad for w in msg.wpnts]))
         kap = np.array([w.kappa_radpm for w in msg.wpnts])
         v = np.array([w.vx_mps for w in msg.wpnts])
+        a_b = float(self.P['ref_brake'])
+        if a_b > 0.0:
+            ds = np.diff(s)
+            for i in range(len(v) - 2, -1, -1):
+                v[i] = min(v[i], np.sqrt(v[i + 1] ** 2 + 2.0 * a_b * ds[i]))
         s_gb = np.array([w.s_m for w in msg.wpnts])
         d_gb = np.array([w.d_m for w in msg.wpnts])
         self._ref_new = {'xy': xy, 's': s, 'psi': psi, 'kappa': kap, 'v': v, 's_gb': s_gb, 'd_gb': d_gb}
@@ -364,6 +421,8 @@ class LTVMPC(Node):
         x, y, yaw = self.pose
         v = max(self.speed, 0.0)
         tau = P['delay']
+        if P['delay_adapt']:
+            tau += max(0.0, self.compute_ema - P['delay_ref_compute'])
         d_tau = self.delta + float(np.clip(self.last_steer - self.delta, -P['sv_max'] * tau, P['sv_max'] * tau))
         x += v * np.cos(yaw) * tau
         y += v * np.sin(yaw) * tau
@@ -380,6 +439,8 @@ class LTVMPC(Node):
         # blending, otherwise the stale offset shifts the corridor and pushes the car into the wall (tested)
         jumped = self.last_xy is not None and np.hypot(x - self.last_xy[0], y - self.last_xy[1]) > P['jump_dist']
         self.last_xy = (x, y)
+        if jumped or self.t_start is None:
+            self.t_start = now
         if jumped:
             self.off_y = self.off_psi = 0.0
         new = self._ref_new
@@ -400,6 +461,14 @@ class LTVMPC(Node):
 
         s0, e_y, e_psi = self._errors(ref, x, y, yaw)
         guard = abs(e_psi) > P['guard_epsi'] or abs(e_y) > P['guard_ey']
+
+        # lateral error integral (frozen while the guard is active, dropped after a pose jump)
+        if jumped or P['ey_int_ki'] <= 0.0:
+            self.i_ey = 0.0
+        elif not guard:
+            ki = P['ey_int_ki'] if v > P['ey_int_vmin'] else 0.0
+            self.i_ey += (ki * (e_y - self.off_y) - self.i_ey / P['ey_int_leak']) * el
+            self.i_ey = float(np.clip(self.i_ey, -P['ey_int_max'], P['ey_int_max']))
 
         # dt stays fixed: the command is the steering one step ahead (X[1,3]), so shrinking dt to fit
         # the local path slowed the steering response and made the car weave into the wall (tested)
@@ -424,9 +493,9 @@ class LTVMPC(Node):
         off_k = self.off_y * np.exp(-dt * np.arange(1, N + 1) / btau) if btau > 0.0 else np.zeros(N)
         bounds = self._corridor(ref, s_h)
         if bounds is not None:
-            bounds = (bounds[0] - off_k, bounds[1] - off_k)
+            bounds = (bounds[0] - off_k + self.i_ey, bounds[1] - off_k + self.i_ey)
 
-        x0 = np.array([e_y - self.off_y, e_psi - self.off_psi, v, d_tau])
+        x0 = np.array([e_y - self.off_y + self.i_ey, e_psi - self.off_psi, v, d_tau])
         sol = self._build_and_solve(x0, vr, vlin, kr, dt, bounds)
         slack = 0.0
         if sol is None:
@@ -440,11 +509,21 @@ class LTVMPC(Node):
         else:
             X, U, slack = sol
             steer = float(np.clip(X[1, 3], -P['steer_max'], P['steer_max']))
-            speed = float(max(X[min(int(P['cmd_speed_step']), N), 2], 0.0))
+            if P['speed_ff']:
+                a_plan = float(U[0, 1])
+                kp = P['kp_acc'] if a_plan > 0.0 else P['kp_brake']
+                speed = float(max(v + a_plan / kp, 0.0))
+            else:
+                speed = float(max(X[min(int(P['cmd_speed_step']), N), 2], 0.0))
             status = 'ok'
         if gap is not None:
             speed = min(speed, v_trail)
             status += f'+trail(gap={gap:.2f})'
+        if P['soft_start_speed'] > 0.0 and self.t_start is not None:
+            cap = P['soft_start_speed'] + P['soft_start_acc'] * (now - self.t_start)
+            if cap < 15.0 and speed > cap:
+                speed = cap
+                status += '+soft_start'
         if guard:
             # stop accelerating, but never brake hard at speed: a 6 -> 1.5 m/s step with full steering
             # spun the car (tested)
@@ -460,9 +539,10 @@ class LTVMPC(Node):
         self.last_steer, self.last_speed, self.last_time = steer, speed, now
 
         ms = (time.perf_counter() - tic) * 1000.0
+        self.compute_ema = 0.8 * self.compute_ema + 0.2 * min(ms / 1000.0, 0.05)
         self.lat_pub.publish(Float32(data=float(ms)))
         self.dbg_pub.publish(String(data=f'{status} e_y={e_y:+.3f} e_psi={e_psi:+.3f} v={v:.2f} '
-                                         f'vr0={vr[0]:.2f} k0={kr[0]:+.2f} cmd=({steer:+.3f},{speed:.2f}) '
+                                         f'ie={self.i_ey:+.2f} vr0={vr[0]:.2f} k0={kr[0]:+.2f} cmd=({steer:+.3f},{speed:.2f}) '
                                          f'off={self.off_y:+.2f} dt={dt:.3f} slack={slack:.2f} ms={ms:.1f}'))
         if sol is not None:
             self._publish_prediction(ref, s0, X, vlin, dt, off_k)
@@ -483,7 +563,7 @@ class LTVMPC(Node):
             xr = float(np.interp(s, ref['s'], ref['xy'][:, 0]))
             yr = float(np.interp(s, ref['s'], ref['xy'][:, 1]))
             pr = float(np.interp(s, ref['s'], ref['psi']))
-            ey = X[k, 0] + offs[k]
+            ey = X[k, 0] + offs[k] - self.i_ey
             mk.points.append(Point(x=xr - ey * np.sin(pr), y=yr + ey * np.cos(pr), z=0.08))
             if k < len(vlin):
                 s += vlin[k] * dt
