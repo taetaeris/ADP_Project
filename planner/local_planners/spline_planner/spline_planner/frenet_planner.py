@@ -86,11 +86,11 @@ class FrenetTrajectoryPlanner:
     def __init__(
         self,
         car_width: float = 0.31,
-        wall_margin: float = 0.10,
-        obs_margin: float = 0.14,
-        kappa_max: float = 1.85,
-        a_lat_max: float = 6.5,
-        horizon_dist: float = 7.5,
+        wall_margin: float = 0.14,
+        obs_margin: float = 0.15,
+        kappa_max: float = 1.55,
+        a_lat_max: float = 4.8,
+        horizon_dist: float = 8.5,
         dt: float = 0.08,
     ):
         self.car_width = car_width
@@ -101,18 +101,20 @@ class FrenetTrajectoryPlanner:
         self.horizon_dist = horizon_dist
         self.dt = dt
 
-        # Sampling parameters
+        # Sampling parameters (speed-adaptive in plan())
         self.t_samples = [0.65, 0.95, 1.35]
+        self.t_samples_fast = [0.45, 0.70, 1.05]
         self.v_scales = [1.0, 0.72, 0.45]
 
-        # Cost weights (C_tot = k_lat * C_lat + k_lon * C_lon + w_o * sum(exp(-c_i)) + w_c * (d_T - d_prev)^2)
+        # Cost weights (with expected traversal time C_time for high-speed time-optimal avoidance)
         self.k_j = 0.05
         self.k_t = 0.10
         self.k_d = 1.60
         self.k_lat = 1.0
         self.k_lon = 0.40
         self.w_o = 2.20
-        self.w_c = 1.20
+        self.w_c = 2.40
+        self.w_time = 0.80
 
         self.prev_d_T: float = 0.0
 
@@ -178,7 +180,8 @@ class FrenetTrajectoryPlanner:
                 np.array([0.0])
             ]), 3))
             half_car_m = 0.5 * self.car_width + wall_m
-            for T in self.t_samples:
+            active_t_samples = self.t_samples_fast if cur_vs >= 3.2 else self.t_samples
+            for T in active_t_samples:
                 # Total time horizon to cover horizon_dist at current/target speed
                 t_plan = np.arange(0.0, T + 1e-6, self.dt)
                 for v_scale in self.v_scales:
@@ -259,6 +262,7 @@ class FrenetTrajectoryPlanner:
                             if np.any(d_full > upper_d) or np.any(d_full < lower_d):
                                 continue
 
+
                             # Stage 2: Multi-Obstacle Collision Check in (s, d) with temporal propagation
                             collided = False
                             min_clearances = []
@@ -306,8 +310,9 @@ class FrenetTrajectoryPlanner:
                             c_lon = (v_ref - v_T) ** 2
                             c_safety = self.w_o * sum(np.exp(-2.5 * c) for c in min_clearances) if min_clearances else 0.0
                             c_consist = self.w_c * ((d_T - self.prev_d_T) ** 2)
+                            c_time = self.w_time * float(np.sum(ds_cart / np.maximum(v_cmd, 0.5)))
 
-                            total_cost = self.k_lat * c_lat + self.k_lon * c_lon + c_safety + c_consist
+                            total_cost = self.k_lat * c_lat + self.k_lon * c_lon + c_safety + c_consist + c_time
 
                             if total_cost < best_cost:
                                 best_cost = total_cost
