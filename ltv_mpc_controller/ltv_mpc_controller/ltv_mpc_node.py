@@ -134,6 +134,12 @@ class LTVMPC(Node):
             # track corridor (soft)
             'corridor': True,
             'wall_clearance': 0.24,  # half car width 0.155 + margin [m]
+            # obstacles in the corridor: where the path passes beside an obstacle, the car must stay on
+            # that side. All OVERTAKE collisions were the car drifting a few cm off a path that passed
+            # the obstacle closely. Not applied where the path goes through the obstacle (TRAILING).
+            'obs_corridor': True,
+            'obs_clearance': 0.20,   # [m] from the obstacle edge to the car centre (half width 0.155)
+            'obs_s_ext': 0.35,       # [m] added before/after the obstacle along s (half car length 0.29)
             'rho_q': 2000.0,         # quadratic slack weight
             'rho_l': 200.0,          # linear slack weight
             # large-error guard
@@ -306,6 +312,19 @@ class LTVMPC(Node):
         c = self.P['wall_clearance']
         ub = dl - d_ref - c
         lb = -(dr + d_ref) + c
+        if self.P['obs_corridor'] and self.obstacles:
+            co, ext = self.P['obs_clearance'], self.P['obs_s_ext']
+            for o in self.obstacles:
+                length = ((o.s_end - o.s_start) % L) + 2.0 * ext
+                if length > 5.0:
+                    continue
+                on = ((s_glob - o.s_start + ext) % L) <= length
+                if not np.any(on):
+                    continue
+                left = on & (d_ref >= o.d_left)      # path passes left of the obstacle
+                right = on & (d_ref <= o.d_right)    # path passes right of it
+                lb = np.where(left, np.maximum(lb, o.d_left + co - d_ref), lb)
+                ub = np.where(right, np.minimum(ub, o.d_right - co - d_ref), ub)
         bad = ub < lb                     # track narrower than the car: aim for the middle
         mid = 0.5 * (ub + lb)
         ub[bad], lb[bad] = mid[bad], mid[bad]
@@ -439,7 +458,10 @@ class LTVMPC(Node):
         # blending, otherwise the stale offset shifts the corridor and pushes the car into the wall (tested)
         jumped = self.last_xy is not None and np.hypot(x - self.last_xy[0], y - self.last_xy[1]) > P['jump_dist']
         self.last_xy = (x, y)
-        if jumped or self.t_start is None:
+        # restart the soft start only for a real reset (2D Pose Estimate / teleport: the simulator sets
+        # the car down at rest). A pf correction while driving also jumps the pose; restarting then cut
+        # the speed from 4.6 to 2.2 m/s at once and the car swerved into the wall (tested).
+        if (jumped and v < 0.5) or self.t_start is None:
             self.t_start = now
         if jumped:
             self.off_y = self.off_psi = 0.0
