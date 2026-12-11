@@ -476,7 +476,7 @@ class ObstacleSpliner(Node):
         return wpnts, mrks
 
     def _obs_filtering(self, obstacles: ObstacleArray) -> List[Obstacle]:
-        obs_on_traj = [obs for obs in obstacles.obstacles if abs(obs.d_center) < self.obs_traj_tresh]
+        obs_on_traj = [obs for obs in obstacles.obstacles if abs(obs.d_center) < max(self.obs_traj_tresh, 0.95) or (self.cur_d is not None and abs(obs.d_center - self.cur_d) < 0.75)]
         close_obs = []
         for obs in obs_on_traj:
             obs = self._predict_obs_movement(obs)

@@ -6,12 +6,12 @@ state_machine:
     n_loc_wpnts: 70
     volt_threshold: 11.
     force_state: False
-    splini_ttl: 2.0
+    splini_ttl: 0.4
     gb_ego_width_m: 0.6
     lateral_width_gb_m: 0.7
     gb_horizon_m: 6.5
     overtaking_horizon_m: 3.0
-    lateral_width_ot_m: 0.0
+    lateral_width_ot_m: 0.32
     splini_hyst_timer_sec: 0.0
     ftg_threshold_speed: 0.1
     ftg_timer_sec: 3.
