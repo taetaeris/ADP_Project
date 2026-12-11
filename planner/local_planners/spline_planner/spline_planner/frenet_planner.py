@@ -170,21 +170,24 @@ class FrenetTrajectoryPlanner:
         best_cand = None
         best_cost = float("inf")
 
-        margin_passes = [(self.wall_margin, self.obs_margin, 15, (0.0,))]
-        if cur_vs < 1.0:
-            margin_passes.append((0.04, 0.05, 25, (0.0, 0.90)))
+        # Pass 1: nominal safety margins (fast, 40Hz-capable)
+        # Pass 2 (fallback only if Pass 1 returns None): relaxed margins, higher kappa cap, slower speeds
+        margin_passes = [
+            (self.wall_margin, self.obs_margin, self.kappa_max, 17, (0.0,), self.v_scales),
+            (0.04, 0.05, 2.25, 21, (0.0, 0.30), [0.65, 0.35]),
+        ]
 
-        for (wall_m, obs_m, n_d, t_holds) in margin_passes:
+        for (wall_m, obs_m, k_limit, n_d, t_holds, v_scale_list) in margin_passes:
             d_samples = np.unique(np.round(np.concatenate([
-                np.linspace(d_min, d_max, n_d),
+                np.linspace(max(d_min, -1.4), min(d_max, 1.4), n_d),
                 np.array([0.0])
             ]), 3))
             half_car_m = 0.5 * self.car_width + wall_m
-            active_t_samples = self.t_samples_fast if cur_vs >= 3.2 else self.t_samples
+            active_t_samples = self.t_samples_fast if (cur_vs >= 3.2 or wall_m < self.wall_margin) else self.t_samples
             for T in active_t_samples:
                 # Total time horizon to cover horizon_dist at current/target speed
                 t_plan = np.arange(0.0, T + 1e-6, self.dt)
-                for v_scale in self.v_scales:
+                for v_scale in v_scale_list:
                     v_T = max(1.0, v_ref * v_scale)
                     lon_poly = QuarticPolynomial(0.0, v_start, 0.0, v_T, 0.0, T)
                     s_plan = lon_poly.calc_point(t_plan)
@@ -208,10 +211,9 @@ class FrenetTrajectoryPlanner:
 
                     s_abs = (cur_s + s_rel) % gb_max_s
                     gb_idxs = (s_abs / wpnt_dist).astype(int) % gb_max_idx
-                    tb_left = np.array([gb_wpnts[i].d_left for i in gb_idxs])
-                    tb_right = np.array([gb_wpnts[i].d_right for i in gb_idxs])
-                    gb_vx = np.array([gb_wpnts[i].vx_mps for i in gb_idxs])
-
+                    gb_vx = np.array([gb_wpnts[idx].vx_mps for idx in gb_idxs])
+                    tb_left = np.array([gb_wpnts[idx].d_left for idx in gb_idxs])
+                    tb_right = np.array([gb_wpnts[idx].d_right for idx in gb_idxs])
                     upper_d = tb_left - half_car_m
                     lower_d = -tb_right + half_car_m
 
@@ -228,8 +230,8 @@ class FrenetTrajectoryPlanner:
                         lat_profiles.append((d_hold, j_d))
 
                         if abs(d_T) > 0.05 and len(t_full) > len(t_plan):
-                            T_ret = 0.85
-                            d_end_list = [0.0, -0.65, 0.65] if len(obs_list) >= 2 else [0.0]
+                            T_ret = 0.70
+                            d_end_list = [0.0, -0.25, 0.25, -0.48, 0.48] if len(obs_list) >= 2 else [0.0]
                             for d_end in d_end_list:
                                 for T_hold in t_holds:
                                     t_ret_start = T + T_hold
@@ -297,7 +299,7 @@ class FrenetTrajectoryPlanner:
                             kappa = np.gradient(dpsi) / ds_cart
 
                             max_k = float(np.max(np.abs(kappa)))
-                            if max_k > self.kappa_max:
+                            if max_k > k_limit:
                                 continue
 
                             # Target speeds along path capped by lateral acceleration limit & global speed scaling

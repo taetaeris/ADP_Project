@@ -155,8 +155,10 @@ class StateMachine(Node):
         if len(data.wpnts) > 0:
             self.splini_ttl_counter = int(self.params.splini_ttl * self.params.rate_hz)
             self.avoidance_wpnts = data
-        else:
-            pass
+        elif self.glb_wpnts is not None and (len(self.obstacles) == 0 or self._check_gbfree):
+            self.last_valid_avoidance_wpnts = None
+            self.avoidance_wpnts = OTWpntArray()
+            self.splini_ttl_counter = -1
 
     def obstacles_cb(self, data):
         if len(data.obstacles) != 0:
@@ -193,9 +195,10 @@ class StateMachine(Node):
                     dist_to_obj = (obs_s - self.cur_s) % self.track_length
                     if dist_to_obj < horizon and len(self.last_valid_avoidance_wpnts):
                         obs_d = obs.d_center
-                        avoid_wpnt_idx = np.argmin(
-                            np.array([abs(avoid_s.s_m - obs_s) for avoid_s in self.last_valid_avoidance_wpnts])
-                        )
+                        s_diffs = np.array([abs(avoid_s.s_m - obs_s) for avoid_s in self.last_valid_avoidance_wpnts])
+                        avoid_wpnt_idx = int(np.argmin(s_diffs))
+                        if s_diffs[avoid_wpnt_idx] > 0.5:
+                            continue
                         ot_d = self.last_valid_avoidance_wpnts[avoid_wpnt_idx].d_m
                         ot_obs_dist = ot_d - obs_d
                         if abs(ot_obs_dist) < self.params.lateral_width_ot_m:
