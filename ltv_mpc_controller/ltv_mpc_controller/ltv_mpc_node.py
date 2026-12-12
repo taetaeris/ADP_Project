@@ -92,7 +92,8 @@ class LTVMPC(Node):
             # than a_dec, and the MPC (1 s horizon) started braking too late: the car entered the first
             # corner 1-1.5 m/s too fast and hit the wall (pf, 1 of 3 runs). A backward pass over the
             # local path caps v so it can be reached with ref_brake. 0 disables.
-            'ref_brake': 5.5,        # [m/s^2]
+            # __init__ 함수 내 ref_brake, wall_clearance, trailing_gap 조정은 강민석 수정
+            'ref_brake': 4.0,        # [m/s^2]  # 강민석
             # soft start: at start-up and after a pose jump (2D Pose Estimate) the pf pose is not yet
             # converged (errors up to 1.8 m / 0.8 rad measured against ground truth); reaching 7.5 m/s
             # within 1.5 s crashed. The speed cap rises from soft_start_speed by soft_start_acc.
@@ -133,7 +134,7 @@ class LTVMPC(Node):
             'jump_dist': 0.5,        # pose moving more than this in one cycle = relocalisation [m]
             # track corridor (soft)
             'corridor': True,
-            'wall_clearance': 0.24,  # half car width 0.155 + margin [m]
+            'wall_clearance': 0.27,  # half car width 0.155 + margin [m]  # 강민석
             # obstacles in the corridor: where the path passes beside an obstacle, the car must stay on
             # that side. All OVERTAKE collisions were the car drifting a few cm off a path that passed
             # the obstacle closely. Not applied where the path goes through the obstacle (TRAILING).
@@ -151,7 +152,7 @@ class LTVMPC(Node):
             'fallback_speed': 0.8,   # [m/s]
             # TRAILING gap control, same law and gains as controller/pp.py (config/SIM/l1_params.yaml)
             'trailing': True,        # False: ignore TRAILING (old behaviour, drives into the obstacle)
-            'trailing_gap': 1.5,     # [m], s distance to the obstacle centre
+            'trailing_gap': 2.0,     # [m], s distance to the obstacle centre  # 강민석
             'trailing_p_gain': 0.5,
             'trailing_i_gain': 0.001,
             'trailing_d_gain': 0.2,
@@ -535,6 +536,9 @@ class LTVMPC(Node):
                 a_plan = float(U[0, 1])
                 kp = P['kp_acc'] if a_plan > 0.0 else P['kp_brake']
                 speed = float(max(v + a_plan / kp, 0.0))
+                # loop 함수 내 감속 시 속도 지연 과속 상한은 강민석 수정
+                if a_plan < -0.5 and v > vr[0]:  # 강민석
+                    speed = min(speed, float(vr[0]))  # 강민석
             else:
                 speed = float(max(X[min(int(P['cmd_speed_step']), N), 2], 0.0))
             status = 'ok'

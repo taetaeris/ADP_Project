@@ -440,9 +440,19 @@ class ParticleFiler(Node):
             self._reset_tracking()  # 김도형
             self.last_pose, self.last_stamp = pose, msg.header.stamp  # 김도형
             return  # 김도형
+        # odomCB 함수 비정상 오돔 점프 방어 로직은 강민석 수정
+        inc = laser_increment(self.last_pose, pose)  # 강민석
+        step_dist = float(np.hypot(inc[0], inc[1]))  # 강민석
+        if dt > 0.25 or step_dist > 0.8 or abs(inc[2]) > 0.7:  # 강민석
+            self.get_logger().warn(  # 강민석
+                f"PF ignored abnormal odom jump (dt={dt*1000:.1f}ms, dist={step_dist:.2f}m, dh={inc[2]:.2f}rad)",  # 강민석
+                throttle_duration_sec=1.0,  # 강민석
+            )  # 강민석
+            self.last_pose, self.last_stamp = pose, msg.header.stamp  # 강민석
+            return  # 강민석
         if dt > 0.08:  # 김도형
             self.get_logger().warn(f"PF odom gap {dt*1000:.1f} ms", throttle_duration_sec=1.0)  # 김도형
-        self.odometry_data = laser_increment(self.last_pose, pose)  # 김도형
+        self.odometry_data = inc  # 강민석
         self.last_pose, self.last_stamp = pose, msg.header.stamp  # 김도형
         self.odom_initialized = True  # 김도형
         self.update()  # 김도형
@@ -455,6 +465,8 @@ class ParticleFiler(Node):
         self.tracking = False  # 김도형
         self.inferred_pose = None  # 김도형
         self.skipped_beams = 0  # 김도형
+        # _reset_tracking 함수 no_scan_steps 초기화는 강민석 수정
+        self.no_scan_steps = 0  # 강민석
 
     def _seed_laser_from_base(self):  # 김도형
         self.particles[:,0] += LASER_X*np.cos(self.particles[:,2])  # 김도형
@@ -789,11 +801,12 @@ class ParticleFiler(Node):
         if not (self.lidar_initialized and self.odom_initialized and self.map_initialized):  # 김도형
             return  # 김도형
         with self.state_lock:  # 김도형
+            # update 함수 스캔 타임스탬프 허용치 완화 및 오픈루프 정지 가드는 강민석 수정
             age_ns = stamp_ns(self.last_stamp) - self.scan_ns if self.scan_ns else 0  # 김도형
-            fresh = self.pending_scan and abs(age_ns) <= 60_000_000  # 김도형
+            fresh = self.pending_scan and abs(age_ns) <= 150_000_000  # 강민석
             self.pending_scan = False  # 김도형
             if not fresh and self.inferred_pose is None:  # 김도형
-                if abs(age_ns) > 60_000_000:  # 김도형
+                if abs(age_ns) > 150_000_000:  # 강민석
                     self.get_logger().warn(  # 김도형
                         f"PF waiting for aligned scan: delta {age_ns/1e6:.1f} ms", throttle_duration_sec=2.0)  # 김도형
                 return  # 김도형
@@ -802,8 +815,16 @@ class ParticleFiler(Node):
             self.iters += 1  # 김도형
             t0 = time.perf_counter()  # 김도형
             if fresh:  # 김도형
+                self.no_scan_steps = 0  # 강민석
                 self.MCL(action, self.downsampled_ranges.copy())  # 김도형
             else:
+                self.no_scan_steps += 1  # 강민석
+                if self.no_scan_steps > 8 or abs(age_ns) > 300_000_000:  # 강민석
+                    self.get_logger().warn(  # 강민석
+                        f"PF paused open-loop prediction (no_scan={self.no_scan_steps}, delta={age_ns/1e6:.1f}ms)",  # 강민석
+                        throttle_duration_sec=1.0,  # 강민석
+                    )  # 강민석
+                    return  # 강민석
                 # 중복되거나 지연된 스캔은 재사용하지 않고 이동량만 반영한다.  # 김도형
                 self.motion_model(self.particles, action, add_noise=False)  # 김도형
                 self.skipped_beams = 0  # 김도형
