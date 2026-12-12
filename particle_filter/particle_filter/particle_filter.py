@@ -55,6 +55,25 @@ VAR_REPEAT_ANGLES_EVAL_SENSOR_ONE_SHOT = 3
 VAR_RADIAL_CDDT_OPTIMIZATIONS = 4
 
 
+def normalize_pf(w):  # 김도형 — 가중치 정규화
+    w[~np.isfinite(w) | (w < 0)] = 0  # 김도형
+    peak = w.max()  # 김도형 — 합을 구하기 전 최댓값으로 나눠 수치 범위 조정
+    if peak <= 0:  # 김도형
+        w.fill(1.0 / w.size)  # 김도형 — 유효 가중치가 없으면 균등 분포로 복구
+        return False  # 김도형
+    w /= peak  # 김도형
+    w /= w.sum()  # 김도형
+    return True  # 김도형
+
+
+def log_retry(table, obs, rays, resolution, exponent):  # 김도형 — 센서 확률의 곱이 0이 될 때 로그 공간에서 재계산
+    def pixels(x):  # 김도형
+        return np.clip(np.nan_to_num(x / resolution), 0, len(table)-1).astype(np.intp)  # 김도형
+    prob = table[pixels(obs), pixels(rays).reshape(-1, obs.size)]  # 김도형
+    score = np.log(np.maximum(prob, 1e-300)).sum(axis=1) * exponent  # 김도형
+    return np.exp(score - score.max())  # 김도형
+
+
 class ParticleFiler(Node):
     '''
     This class implements Monte Carlo Localization based on odometry and a laser scanner.
@@ -348,6 +367,7 @@ class ParticleFiler(Node):
         r = np.asarray(msg.ranges[::self.ANGLE_STEP], dtype=np.float32)
         # Inf/NaN 처리: Inf는 최대거리로, NaN은 최대거리(또는 0)로 통일
         r[~np.isfinite(r)] = self.MAX_RANGE_METERS
+        np.clip(r, 0, self.MAX_RANGE_METERS, out=r)  # 김도형 — LiDAR 측정 범위 제한
         self.downsampled_ranges = r
         self.lidar_initialized = True
 
@@ -636,7 +656,10 @@ class ParticleFiler(Node):
         if self.SHOW_FINE_TIMING:
             t = time.time()
         # draw the proposal distribution from the old particles
-        proposal_indices = np.random.choice(self.particle_indices, self.MAX_PARTICLES, p=self.weights)
+        cdf = np.cumsum(self.weights, dtype=np.float64)  # 김도형 — 계통 리샘플링용 누적 분포
+        cdf[-1] = 1.0  # 김도형
+        proposal_indices = np.searchsorted(cdf, (np.arange(self.MAX_PARTICLES) +  # 김도형
+                                                np.random.random()) / self.MAX_PARTICLES, side="right")  # 김도형
         proposal_distribution = self.particles[proposal_indices,:]
         if self.SHOW_FINE_TIMING:
             t_propose = time.time()
@@ -651,31 +674,16 @@ class ParticleFiler(Node):
         if self.SHOW_FINE_TIMING:
             t_sensor = time.time()
 
-        # normalize importance weights
-        self.weights /= np.sum(self.weights)
-        if self.SHOW_FINE_TIMING:
-            t_norm = time.time()
-        
-        # -------------------- normalize weights (robust) --------------------
-        # (a) 비정상 값 치환
-        #   - NaN/Inf -> 0 으로 (일단 버리되 아래서 바닥값 더해줌)
-        np.nan_to_num(self.weights, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-
-        # (b) 음수 방지 (수치오차로 음수 튀는 경우)
-        np.maximum(self.weights, 0.0, out=self.weights)
-
-        # (c) 전부 0 이면 균등 분포로 리셋
-        wsum = float(np.sum(self.weights))
-        if not np.isfinite(wsum) or wsum <= 0.0:
-            self.get_logger().warn('Weight sum invalid (nan/inf/zero). Resetting to uniform.')
-            self.weights.fill(1.0 / self.MAX_PARTICLES)
-        else:
-        # (d) 작은 바닥값을 더해 디바이드바이제로/언더플로우 완화
-        #     epsilon은 파티클 수에 따라 작게 설정
-            eps = 1e-12
-            self.weights += eps
-            self.weights /= np.sum(self.weights)
-        # ----------------------------------------------------------------------
+        # Remove invalid entries before the first division.  # 김도형
+        w = self.weights  # 김도형
+        w[~np.isfinite(w) | (w < 0)] = 0  # 김도형
+        if not w.any() and self.RANGELIB_VAR == VAR_REPEAT_ANGLES_EVAL_SENSOR:  # 김도형
+            # Reuse the rays already cast by variant 2 when products underflow.  # 김도형
+            self.get_logger().warn("PF retry in log space", throttle_duration_sec=5.0)  # 김도형
+            w[:] = log_retry(self.sensor_model_table, o, self.ranges,  # 김도형
+                             self.map_info.resolution, self.INV_SQUASH_FACTOR)  # 김도형
+        if not normalize_pf(w):  # 김도형
+            self.get_logger().warn("PF uniform fallback", throttle_duration_sec=5.0)  # 김도형
 
         if self.SHOW_FINE_TIMING:
             t_norm = time.time()
@@ -693,7 +701,10 @@ class ParticleFiler(Node):
     
     def expected_pose(self):
         # returns the expected value of the pose given the particle distribution
-        return np.dot(self.particles.transpose(), self.weights)
+        pose = np.dot(self.particles.transpose(), self.weights)  # 김도형
+        h = self.particles[:, 2]  # 김도형
+        pose[2] = np.arctan2(self.weights @ np.sin(h), self.weights @ np.cos(h))  # 김도형 — ±π 경계에서 방향각을 원형 평균으로 계산
+        return pose  # 김도형
 
     def update(self):
         '''
