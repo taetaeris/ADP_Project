@@ -60,10 +60,12 @@ from std_msgs.msg import Float32, String
 from visualization_msgs.msg import Marker
 
 
+# yaw_from_quat 함수는 김태연 담당
 def yaw_from_quat(q):
     return np.arctan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
 
+# wrap 함수는 김태연 담당
 def wrap(a):
     return (a + np.pi) % (2.0 * np.pi) - np.pi
 
@@ -71,6 +73,7 @@ def wrap(a):
 class LTVMPC(Node):
     NX, NU = 4, 2
 
+    # __init__ 함수는 김태연 담당 (ref_brake, wall_clearance, trailing_gap 값 조정은 강민석 수정)
     def __init__(self):
         super().__init__('ltv_mpc')
         p = {
@@ -205,24 +208,30 @@ class LTVMPC(Node):
         self.get_logger().info(f'LTV-MPC started (N={self.P["N"]}, dt={self.P["dt"]})')
 
     # ---------------- callbacks ----------------
+    # _on_params 함수는 김태연 담당
     def _on_params(self, params):
         for prm in params:
             if prm.name in self.P:
                 self.P[prm.name] = prm.value
         return SetParametersResult(successful=True)
 
+    # pose_cb 함수는 김태연 담당
     def pose_cb(self, msg):
         self.pose = (msg.pose.position.x, msg.pose.position.y, yaw_from_quat(msg.pose.orientation))
 
+    # odom_cb 함수는 김태연 담당
     def odom_cb(self, msg):
         self.speed = float(msg.twist.twist.linear.x)
 
+    # state_cb 함수는 김태연 담당
     def state_cb(self, msg):
         self.sm_state = msg.data
 
+    # obs_cb 함수는 김태연 담당
     def obs_cb(self, msg):
         self.obstacles = msg.obstacles
 
+    # _trailing_speed 함수는 김태연 담당
     def _trailing_speed(self, el, ref, s0, v):
         """Speed cap in TRAILING: PID on the s gap to the closest obstacle ahead (as in controller/pp.py)."""
         P = self.P
@@ -244,6 +253,7 @@ class LTVMPC(Node):
             cmd = max(P['blind_trailing_speed'], cmd)
         return float(cmd), float(gap)
 
+    # gb_cb 함수는 김태연 담당
     def gb_cb(self, msg):
         if len(msg.wpnts) < 3:
             return
@@ -260,6 +270,7 @@ class LTVMPC(Node):
             self.destroy_subscription(self.gb_sub)
             self.gb_sub = None
 
+    # ref_cb 함수는 김태연 담당
     def ref_cb(self, msg):
         if len(msg.wpnts) < 3:
             return
@@ -279,6 +290,7 @@ class LTVMPC(Node):
         self._ref_new = {'xy': xy, 's': s, 'psi': psi, 'kappa': kap, 'v': v, 's_gb': s_gb, 'd_gb': d_gb}
 
     # ---------------- helpers ----------------
+    # _project 함수는 김태연 담당
     def _project(self, ref, x, y):
         """Arc length of the closest point on the path and the signed lateral error (left +)."""
         xy = ref['xy']
@@ -292,11 +304,13 @@ class LTVMPC(Node):
         e_y = float((t[0] * (y - a[1]) - t[1] * (x - a[0])) / L)
         return s, e_y
 
+    # _errors 함수는 김태연 담당
     def _errors(self, ref, x, y, yaw):
         s0, e_y = self._project(ref, x, y)
         e_psi = float(wrap(yaw - float(np.interp(s0, ref['s'], ref['psi']))))
         return s0, e_y, e_psi
 
+    # _corridor 함수는 김태연 담당
     def _corridor(self, ref, s_h):
         """Bounds on the lateral error to the path at arc lengths s_h, from the global track bounds."""
         gb = self.gb
@@ -331,6 +345,7 @@ class LTVMPC(Node):
         ub[bad], lb[bad] = mid[bad], mid[bad]
         return lb, ub
 
+    # _build_and_solve 함수는 김태연 담당
     def _build_and_solve(self, x0, vr, vlin, kr, dt, bounds):
         """Assemble the QP (OSQP form 0.5 z'Pz + q'z, l <= Az <= u) and solve it.
 
@@ -425,6 +440,7 @@ class LTVMPC(Node):
         return res.x[:nX].reshape(N + 1, nx), res.x[nX:nX + nU].reshape(N, nu), slack
 
     # ---------------- main loop ----------------
+    # loop 함수는 김태연 담당 (감속 시 속도 지연 과속 상한은 강민석 수정)
     def loop(self):
         P = self.P
         if self.pose is None or (self.ref is None and self._ref_new is None):
@@ -573,6 +589,7 @@ class LTVMPC(Node):
         if sol is not None:
             self._publish_prediction(ref, s0, X, vlin, dt, off_k)
 
+    # _publish_prediction 함수는 김태연 담당
     def _publish_prediction(self, ref, s0, X, vlin, dt, off_k):
         mk = Marker()
         mk.header.frame_id = 'map'
@@ -596,6 +613,7 @@ class LTVMPC(Node):
         self.mrk_pub.publish(mk)
 
 
+# main 함수는 김태연 담당
 def main(args=None):
     rclpy.init(args=args)
     node = LTVMPC()
