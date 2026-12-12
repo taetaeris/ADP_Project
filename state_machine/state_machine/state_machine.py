@@ -155,10 +155,11 @@ class StateMachine(Node):
         if len(data.wpnts) > 0:
             self.splini_ttl_counter = int(self.params.splini_ttl * self.params.rate_hz)
             self.avoidance_wpnts = data
-        elif self.glb_wpnts is not None and (len(self.obstacles) == 0 or self._check_gbfree):
-            self.last_valid_avoidance_wpnts = None
-            self.avoidance_wpnts = OTWpntArray()
-            self.splini_ttl_counter = -1
+        # avoidance_cb 함수 내 빈 트랙 즉시 복귀 처리는 강민석 수정
+        elif self.glb_wpnts is not None and (len(self.obstacles) == 0 or self._check_gbfree):  # 강민석
+            self.last_valid_avoidance_wpnts = None  # 강민석
+            self.avoidance_wpnts = OTWpntArray()  # 강민석
+            self.splini_ttl_counter = -1  # 강민석
 
     def obstacles_cb(self, data):
         if len(data.obstacles) != 0:
@@ -195,10 +196,11 @@ class StateMachine(Node):
                     dist_to_obj = (obs_s - self.cur_s) % self.track_length
                     if dist_to_obj < horizon and len(self.last_valid_avoidance_wpnts):
                         obs_d = obs.d_center
-                        s_diffs = np.array([abs(avoid_s.s_m - obs_s) for avoid_s in self.last_valid_avoidance_wpnts])
-                        avoid_wpnt_idx = int(np.argmin(s_diffs))
-                        if s_diffs[avoid_wpnt_idx] > 0.5:
-                            continue
+                        # _check_ofree 함수 내 회피 경로 s 범위 가드는 강민석 수정
+                        s_diffs = np.array([abs(avoid_s.s_m - obs_s) for avoid_s in self.last_valid_avoidance_wpnts])  # 강민석
+                        avoid_wpnt_idx = int(np.argmin(s_diffs))  # 강민석
+                        if s_diffs[avoid_wpnt_idx] > 0.5:  # 강민석
+                            continue  # 강민석
                         ot_d = self.last_valid_avoidance_wpnts[avoid_wpnt_idx].d_m
                         ot_obs_dist = ot_d - obs_d
                         if abs(ot_obs_dist) < self.params.lateral_width_ot_m:
