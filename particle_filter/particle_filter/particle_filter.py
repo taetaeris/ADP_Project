@@ -74,6 +74,33 @@ def log_retry(table, obs, rays, resolution, exponent):  # 김도형 — 센서 �
     return np.exp(score - score.max())  # 김도형
 
 
+LASER_X = 0.27  # SIM scan_distance_to_base_link (m)  # 김도형
+
+
+def stamp_ns(stamp):  # 김도형
+    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)  # 김도형
+
+
+def laser_increment(previous, current):  # 김도형
+    # 차체 회전으로 생기는 라이다의 추가 변위를 이전 차체 좌표계에서 계산한다.  # 김도형
+    dx, dy, dh = current - previous  # 김도형
+    c, sn = np.cos(previous[2]), np.sin(previous[2])  # 김도형
+    dh = np.arctan2(np.sin(dh), np.cos(dh))  # 김도형
+    return np.array([c*dx + sn*dy + LASER_X*(np.cos(dh)-1.0),  # 김도형
+                     -sn*dx + c*dy + LASER_X*np.sin(dh), dh])  # 김도형
+
+
+def beam_mask(predicted, observed, sigma_m):  # 김도형
+    # 리샘플링한 파티클의 예측보다 유난히 짧은 빔만 제외한다.  # 김도형
+    sample = predicted[::max(1, len(predicted)//96)]  # 김도형
+    margin = max(0.25, 3.0*sigma_m)  # 김도형
+    occluded = np.mean(sample > observed[None, :] + margin, axis=0) >= 0.80  # 김도형
+    # 불일치가 넓게 나타나면 위치 자체가 틀렸을 수 있어 전체 스캔을 쓴다.  # 김도형
+    if occluded.mean() > 0.35:  # 김도형
+        occluded.fill(False)  # 김도형
+    return ~occluded  # 김도형
+
+
 class ParticleFiler(Node):
     '''
     This class implements Monte Carlo Localization based on odometry and a laser scanner.
@@ -146,6 +173,8 @@ class ParticleFiler(Node):
         self.last_time = None
         self.last_stamp = None
         self.first_sensor_update = True
+        self._reset_tracking()  # 김도형
+        self.get_logger().info("PF V3: scan freshness, laser offset, short-beam filter")  # 김도형
         self.state_lock = Lock()
 
         # cache this to avoid memory allocation in motion model
@@ -270,8 +299,9 @@ class ParticleFiler(Node):
         t.header.frame_id = 'map'
         t.child_frame_id = 'laser'
         # translation
-        t.transform.translation.x = pose[0]
-        t.transform.translation.y = pose[1]
+        # TF는 라이다 위치를 사용하고 제어에 전달되는 좌표는 차체 기준을 유지한다.  # 김도형
+        t.transform.translation.x = float(pose[0] + LASER_X*np.cos(pose[2]))  # 김도형
+        t.transform.translation.y = float(pose[1] + LASER_X*np.sin(pose[2]))  # 김도형
         t.transform.translation.z = 0.0
         q = tf_transformations.quaternion_from_euler(0., 0., pose[2])
         # rotation
@@ -283,7 +313,7 @@ class ParticleFiler(Node):
         # also publish odometry to facilitate getting the localization pose
         if self.PUBLISH_ODOM:
             odom = Odometry()
-            odom.header.stamp = self.get_clock().now().to_msg()
+            odom.header.stamp = stamp  # 김도형
             odom.header.frame_id = 'map'
             odom.pose.pose.position.x = pose[0]
             odom.pose.pose.position.y = pose[1]
@@ -305,7 +335,7 @@ class ParticleFiler(Node):
         if self.pose_pub.get_subscription_count() > 0 and isinstance(self.inferred_pose, np.ndarray):
             # Publish the inferred pose for visualization
             ps = PoseStamped()
-            ps.header.stamp = self.get_clock().now().to_msg()
+            ps.header.stamp = self.last_stamp  # 김도형
             ps.header.frame_id = 'map'
             ps.pose.position.x = self.inferred_pose[0]
             ps.pose.position.y = self.inferred_pose[1]
@@ -324,8 +354,8 @@ class ParticleFiler(Node):
 
         if self.pub_fake_scan.get_subscription_count() > 0 and isinstance(self.ranges, np.ndarray):
             # generate the scan from the point of view of the inferred position for visualization
-            self.viz_queries[:,0] = self.inferred_pose[0]
-            self.viz_queries[:,1] = self.inferred_pose[1]
+            self.viz_queries[:,0] = self.inferred_pose[0] + LASER_X*np.cos(self.inferred_pose[2])  # 김도형
+            self.viz_queries[:,1] = self.inferred_pose[1] + LASER_X*np.sin(self.inferred_pose[2])  # 김도형
             self.viz_queries[:,2] = self.downsampled_angles + self.inferred_pose[2]
             self.range_method.calc_range_many(self.viz_queries, self.viz_ranges)
             self.publish_scan(self.downsampled_angles, self.viz_ranges)
@@ -356,7 +386,17 @@ class ParticleFiler(Node):
         '''
         Initializes reused buffers, and stores the relevant laser scanner data for later use.
         '''
-        if not isinstance(self.laser_angles, np.ndarray):
+        if len(msg.ranges) < 2*self.ANGLE_STEP:  # 김도형
+            return  # 김도형
+        ns = stamp_ns(msg.header.stamp)  # 김도형
+        if ns and self.scan_ns and ns <= self.scan_ns and self.scan_ns-ns < 1_000_000_000:  # 김도형
+            return  # 김도형
+        r = np.array(msg.ranges[::self.ANGLE_STEP], dtype=np.float32, copy=True)  # 김도형
+        if np.count_nonzero(np.isfinite(r) & (r > 0)) < r.size//2:  # 김도형
+            self.get_logger().warn("PF rejected invalid scan", throttle_duration_sec=2.0)  # 김도형
+            return  # 김도형
+        if not isinstance(self.laser_angles, np.ndarray) or len(msg.ranges) != len(self.laser_angles):  # 김도형
+            self.first_sensor_update = True  # 김도형
             self.get_logger().info('...Received first LiDAR message')
             self.laser_angles = np.linspace(msg.angle_min, msg.angle_max, len(msg.ranges))
             self.downsampled_angles = np.copy(self.laser_angles[0::self.ANGLE_STEP]).astype(np.float32)
@@ -364,9 +404,10 @@ class ParticleFiler(Node):
             self.viz_ranges = np.zeros(self.downsampled_angles.shape[0], dtype=np.float32)
             self.get_logger().info(str(self.downsampled_angles.shape[0]))
 
-        r = np.asarray(msg.ranges[::self.ANGLE_STEP], dtype=np.float32)
+        self.scan_ns = ns  # 김도형
+        self.pending_scan = True  # 김도형
         # Inf/NaN 처리: Inf는 최대거리로, NaN은 최대거리(또는 0)로 통일
-        r[~np.isfinite(r)] = self.MAX_RANGE_METERS
+        r[~np.isfinite(r) | (r <= 0)] = self.MAX_RANGE_METERS  # 김도형
         np.clip(r, 0, self.MAX_RANGE_METERS, out=r)  # 김도형 — LiDAR 측정 범위 제한
         self.downsampled_ranges = r
         self.lidar_initialized = True
@@ -385,22 +426,40 @@ class ParticleFiler(Node):
         pose = np.array([position[0], position[1], orientation])
         self.current_speed = msg.twist.twist.linear.x
 
-        if isinstance(self.last_pose, np.ndarray):
-            # changes in x,y,theta in local coordinate system of the car
-            rot = Utils.rotation_matrix(-self.last_pose[2])
-            delta = np.array([position - self.last_pose[0:2]]).transpose()
-            local_delta = (rot*delta).transpose()
-            
-            self.odometry_data = np.array([local_delta[0,0], local_delta[0,1], orientation - self.last_pose[2]])
+        if not np.all(np.isfinite(pose)):  # 김도형
+            return  # 김도형
+        if self.last_pose is None:  # 김도형
+            self.last_stamp = msg.header.stamp  # 김도형
             self.last_pose = pose
-            self.last_stamp = msg.header.stamp
-            self.odom_initialized = True
-        else:
-            self.get_logger().info('...Received first Odometry message')
-            self.last_pose = pose
+            return  # 김도형
+        ns = stamp_ns(msg.header.stamp)  # 김도형
+        dt = (ns - stamp_ns(self.last_stamp))*1e-9  # 김도형
+        if ns and dt <= 0 and dt > -1.0:  # 김도형
+            return  # 김도형
+        if dt <= -1.0:  # 김도형
+            self._reset_tracking()  # 김도형
+            self.last_pose, self.last_stamp = pose, msg.header.stamp  # 김도형
+            return  # 김도형
+        if dt > 0.08:  # 김도형
+            self.get_logger().warn(f"PF odom gap {dt*1000:.1f} ms", throttle_duration_sec=1.0)  # 김도형
+        self.odometry_data = laser_increment(self.last_pose, pose)  # 김도형
+        self.last_pose, self.last_stamp = pose, msg.header.stamp  # 김도형
+        self.odom_initialized = True  # 김도형
+        self.update()  # 김도형
 
-        # this topic is slower than lidar, so update every time we receive a message
-        self.update()
+    def _reset_tracking(self):  # 김도형
+        self.last_pose = None  # 김도형
+        self.odom_initialized = False  # 김도형
+        self.pending_scan = False  # 김도형
+        self.scan_ns = 0  # 김도형
+        self.tracking = False  # 김도형
+        self.inferred_pose = None  # 김도형
+        self.skipped_beams = 0  # 김도형
+
+    def _seed_laser_from_base(self):  # 김도형
+        self.particles[:,0] += LASER_X*np.cos(self.particles[:,2])  # 김도형
+        self.particles[:,1] += LASER_X*np.sin(self.particles[:,2])  # 김도형
+        self._reset_tracking()  # 김도형
 
     def reset_pose(self, msg):
         '''
@@ -415,6 +474,7 @@ class ParticleFiler(Node):
             self.particles[:,0] = self.inferred_pose[0] + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
             self.particles[:,1] = self.inferred_pose[1] + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
             self.particles[:,2] = self.inferred_pose[2] + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
+            self._seed_laser_from_base()  # 김도형
             self.state_lock.release()
     
     def clicked_pose(self, msg):
@@ -437,6 +497,7 @@ class ParticleFiler(Node):
         self.particles[:,0] = pose.position.x + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
         self.particles[:,1] = pose.position.y + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
         self.particles[:,2] = Utils.quaternion_to_angle(pose.orientation) + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
+        self._seed_laser_from_base()  # 김도형
         self.state_lock.release()
 
     def initialize_global(self):
@@ -457,6 +518,7 @@ class ParticleFiler(Node):
         Utils.map_to_world(permissible_states, self.map_info)
         self.particles = permissible_states
         self.weights[:] = 1.0 / self.MAX_PARTICLES
+        self._reset_tracking()  # 김도형
         self.state_lock.release()
 
     def precompute_sensor_model(self):
@@ -512,7 +574,7 @@ class ParticleFiler(Node):
         if self.RANGELIB_VAR > 0:
             self.range_method.set_sensor_model(self.sensor_model_table)
 
-    def motion_model(self, proposal_dist, action):
+    def motion_model(self, proposal_dist, action, add_noise=True):  # 김도형
         '''
         The motion model applies the odometry to the particle distribution. Since there the odometry
         data is inaccurate, the motion model mixes in gaussian noise to spread out the distribution.
@@ -535,6 +597,8 @@ class ParticleFiler(Node):
         self.local_deltas[:,2] = action[2]
 
         proposal_dist[:,:] += self.local_deltas
+        if not add_noise:  # 김도형
+            return  # 김도형
         proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=self.MAX_PARTICLES)
         proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
         proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
@@ -591,8 +655,18 @@ class ParticleFiler(Node):
             self.range_method.calc_range_repeat_angles(self.queries, self.downsampled_angles, self.ranges)
             if self.SHOW_FINE_TIMING:
                 t_range = time.time()
-            # evaluate the sensor model on the GPU
-            self.range_method.eval_sensor_model(obs, self.ranges, self.weights, num_rays, self.MAX_PARTICLES)
+            rays = self.ranges  # 김도형
+            self.skipped_beams = 0  # 김도형
+            if self.tracking:  # 김도형
+                matrix = rays.reshape(self.MAX_PARTICLES, num_rays)  # 김도형
+                keep = beam_mask(matrix, obs, self.SIGMA_HIT*self.map_info.resolution)  # 김도형
+                self.skipped_beams = int(num_rays - np.count_nonzero(keep))  # 김도형
+                if self.skipped_beams:  # 김도형
+                    obs = np.ascontiguousarray(obs[keep])  # 김도형
+                    rays = np.ascontiguousarray(matrix[:, keep]).reshape(-1)  # 김도형
+            # C++과 로그 공간 재시도 양쪽에 같은 빔만 전달한다.  # 김도형
+            self.range_method.eval_sensor_model(obs, rays, self.weights, obs.size, self.MAX_PARTICLES)  # 김도형
+            self._used_obs, self._used_rays = obs, rays  # 김도형
             if self.SHOW_FINE_TIMING:
                 t_eval = time.time()
             np.power(self.weights, self.INV_SQUASH_FACTOR, self.weights)
@@ -680,7 +754,7 @@ class ParticleFiler(Node):
         if not w.any() and self.RANGELIB_VAR == VAR_REPEAT_ANGLES_EVAL_SENSOR:  # 김도형
             # Reuse the rays already cast by variant 2 when products underflow.  # 김도형
             self.get_logger().warn("PF retry in log space", throttle_duration_sec=5.0)  # 김도형
-            w[:] = log_retry(self.sensor_model_table, o, self.ranges,  # 김도형
+            w[:] = log_retry(self.sensor_model_table, self._used_obs, self._used_rays,  # 김도형
                              self.map_info.resolution, self.INV_SQUASH_FACTOR)  # 김도형
         if not normalize_pf(w):  # 김도형
             self.get_logger().warn("PF uniform fallback", throttle_duration_sec=5.0)  # 김도형
@@ -712,41 +786,53 @@ class ParticleFiler(Node):
 
         Ensures the state is correctly initialized, and acquires the state lock before proceeding.
         '''
-        if self.lidar_initialized and self.odom_initialized and self.map_initialized:
-            if self.state_lock.locked():
-                self.get_logger().info('Concurrency error avoided')
+        if not (self.lidar_initialized and self.odom_initialized and self.map_initialized):  # 김도형
+            return  # 김도형
+        with self.state_lock:  # 김도형
+            age_ns = stamp_ns(self.last_stamp) - self.scan_ns if self.scan_ns else 0  # 김도형
+            fresh = self.pending_scan and abs(age_ns) <= 60_000_000  # 김도형
+            self.pending_scan = False  # 김도형
+            if not fresh and self.inferred_pose is None:  # 김도형
+                if abs(age_ns) > 60_000_000:  # 김도형
+                    self.get_logger().warn(  # 김도형
+                        f"PF waiting for aligned scan: delta {age_ns/1e6:.1f} ms", throttle_duration_sec=2.0)  # 김도형
+                return  # 김도형
+            action = self.odometry_data.copy()  # 김도형
+            self.timer.tick()  # 김도형
+            self.iters += 1  # 김도형
+            t0 = time.perf_counter()  # 김도형
+            if fresh:  # 김도형
+                self.MCL(action, self.downsampled_ranges.copy())  # 김도형
             else:
-                self.state_lock.acquire()
-                self.timer.tick()
-                self.iters += 1
-
-                t1 = time.time()
-                observation = np.copy(self.downsampled_ranges).astype(np.float32)
-                action = np.copy(self.odometry_data)
-                self.odometry_data = np.zeros(3)
-
-                # run the MCL update algorithm
-                self.MCL(action, observation)
-
-                # compute the expected value of the robot pose
-                self.inferred_pose = self.expected_pose()
-                # laser to base_link
-                self.inferred_pose[0] = self.inferred_pose[0] - 0.27 * np.cos(self.inferred_pose[2])
-                self.inferred_pose[1] = self.inferred_pose[1] - 0.27 * np.sin(self.inferred_pose[2])
-                self.state_lock.release()
-                t2 = time.time()
-
-                # publish transformation frame based on inferred pose
-                self.publish_tf(self.inferred_pose, self.last_stamp)
-
-                # this is for tracking particle filter speed
-                ips = 1.0 / (t2 - t1)
-                self.smoothing.append(ips)
-                if self.iters % 10 == 0:
-                    # self.get_logger().info(str(['iters per sec:', int(self.timer.fps()), ' possible:', int(self.smoothing.mean())]))
-                    pass
-
-                self.visualize()
+                # 중복되거나 지연된 스캔은 재사용하지 않고 이동량만 반영한다.  # 김도형
+                self.motion_model(self.particles, action, add_noise=False)  # 김도형
+                self.skipped_beams = 0  # 김도형
+                self.get_logger().warn(  # 김도형
+                    f"PF prediction only: scan delta {age_ns/1e6:.1f} ms", throttle_duration_sec=1.0)  # 김도형
+            laser = self.expected_pose()  # 김도형
+            if fresh:  # 김도형
+                # 초기화 또는 전역 탐색 중에는 빔 제외를 비활성화한다.  # 김도형
+                dx = self.particles[:,0] - laser[0]  # 김도형
+                dy = self.particles[:,1] - laser[1]  # 김도형
+                var_xy = self.weights @ (dx*dx + dy*dy)  # 김도형
+                align = self.weights @ np.cos(self.particles[:,2] - laser[2])  # 김도형
+                self.tracking = bool(var_xy < 0.15**2 and align > 0.98)  # 김도형
+            base = laser.copy()  # 김도형
+            base[0] -= LASER_X*np.cos(laser[2])  # 김도형
+            base[1] -= LASER_X*np.sin(laser[2])  # 김도형
+            if self.inferred_pose is not None:  # 김도형
+                delta = laser_increment(self.inferred_pose, base)  # 김도형
+                correction = np.hypot(*(delta[:2] - action[:2]))  # 김도형
+                turn = delta[2] - action[2]  # 김도형
+                if correction > 0.15 or abs(np.arctan2(np.sin(turn),np.cos(turn))) > 0.20:  # 김도형
+                    self.get_logger().warn(  # 김도형
+                        f"PF innovation {correction:.3f} m, scan delta {age_ns/1e6:.1f} ms, "  # 김도형
+                        f"skipped {self.skipped_beams}, ESS {1.0/(self.weights @ self.weights):.1f}",  # 김도형
+                        throttle_duration_sec=0.5)  # 김도형
+            self.inferred_pose = base  # 김도형
+            self.smoothing.append(1.0/max(time.perf_counter()-t0, 1e-9))  # 김도형
+        self.publish_tf(self.inferred_pose, self.last_stamp)  # 김도형
+        self.visualize()  # 김도형
 
 # import argparse
 # import sys
