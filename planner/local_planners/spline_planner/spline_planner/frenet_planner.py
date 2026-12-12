@@ -1,4 +1,7 @@
+import itertools
+import math
 import numpy as np
+from scipy.interpolate import PchipInterpolator
 from typing import List, Tuple, Optional, Any
 
 
@@ -79,14 +82,14 @@ class QuarticPolynomial:
 class FrenetTrajectoryPlanner:
     """
     Frenet-frame multi-objective trajectory planner based on:
-    - Huang et al., 'Trajectory Planning in Frenet Frame via Multi-Objective Optimization' (IEEE Access 2023)
+    - Huang et al., "Trajectory Planning in Frenet Frame via Multi-Objective Optimization" (IEEE Access 2023)
     - Team 5 multi-obstacle horizon & consistency extensions.
     """
 
     def __init__(
         self,
         car_width: float = 0.31,
-        wall_margin: float = 0.14,
+        wall_margin: float = 0.16,
         obs_margin: float = 0.15,
         kappa_max: float = 1.55,
         a_lat_max: float = 4.8,
@@ -141,11 +144,6 @@ class FrenetTrajectoryPlanner:
         look_idxs = [int(((cur_s + ds) / wpnt_dist) % gb_max_idx) for ds in np.linspace(0.5, self.horizon_dist, 12)]
         max_left = max(gb_wpnts[i].d_left for i in look_idxs)
         max_right = max(gb_wpnts[i].d_right for i in look_idxs)
-        half_car = 0.5 * self.car_width + self.wall_margin
-        d_min = -max(0.1, max_right - half_car)
-        d_max = max(0.1, max_left - half_car)
-
-
 
         # Pre-extract obstacle arrays in local frame ahead of cur_s
         obs_list = []
@@ -166,29 +164,51 @@ class FrenetTrajectoryPlanner:
                     0.5 * obs_wid,
                     r_obs,
                 ))
+        obs_list.sort(key=lambda o: o[0])
+        ahead_obs = [o for o in obs_list if o[0] > 0.1]
+        min_ds_obs = ahead_obs[0][0] if ahead_obs else 99.0
+        max_ds_obs = ahead_obs[-1][0] if ahead_obs else 0.0
+        n_obs = len(obs_list)
 
         best_cand = None
         best_cost = float("inf")
 
         # Pass 1: nominal safety margins (fast, 40Hz-capable)
-        # Pass 2 (fallback only if Pass 1 returns None): relaxed margins, higher kappa cap, slower speeds
+        # Pass 2: relaxed margins, higher kappa cap, slower speeds, obstacle-aligned T
         margin_passes = [
-            (self.wall_margin, self.obs_margin, self.kappa_max, 17, (0.0,), self.v_scales),
-            (0.04, 0.05, 2.25, 21, (0.0, 0.30), [0.65, 0.35]),
+            (self.wall_margin, self.obs_margin, self.kappa_max, 15, (0.0,), self.v_scales, 0.70, [0.0, -0.35, 0.35, -0.60, 0.60]),
+            (0.04, 0.05, 2.45, 13, (0.0,), [0.55, 0.35], 0.55, [0.0, -0.45, 0.45, -0.75, 0.75]),
         ]
 
-        for (wall_m, obs_m, k_limit, n_d, t_holds, v_scale_list) in margin_passes:
+        for p_idx, (wall_m, obs_m, k_limit, n_d, t_holds, v_scale_list, t_ret, d_end_base) in enumerate(margin_passes):
+            half_car_m = 0.5 * self.car_width + wall_m
+            d_min = -max(0.1, max_right - half_car_m)
+            d_max = max(0.1, max_left - half_car_m)
             d_samples = np.unique(np.round(np.concatenate([
                 np.linspace(max(d_min, -1.4), min(d_max, 1.4), n_d),
                 np.array([0.0])
             ]), 3))
-            half_car_m = 0.5 * self.car_width + wall_m
-            active_t_samples = self.t_samples_fast if (cur_vs >= 3.2 or wall_m < self.wall_margin) else self.t_samples
-            for T in active_t_samples:
-                # Total time horizon to cover horizon_dist at current/target speed
-                t_plan = np.arange(0.0, T + 1e-6, self.dt)
-                for v_scale in v_scale_list:
-                    v_T = max(1.0, v_ref * v_scale)
+
+            if n_obs >= 2:
+                d_end_list = [d for d in d_end_base if d_min - 0.05 <= d <= d_max + 0.05]
+                if 0.0 not in d_end_list:
+                    d_end_list.insert(0, 0.0)
+            else:
+                d_end_list = [0.0]
+
+            base_t = list(self.t_samples_fast if (cur_vs >= 3.2 or p_idx > 0) else self.t_samples)
+
+            for v_scale in v_scale_list:
+                v_T = max(1.0, v_ref * v_scale)
+                v_avg = 0.5 * (v_start + v_T)
+                active_t_samples = list(base_t)
+                if p_idx > 0 and ahead_obs:
+                    t_obs1 = float(np.clip(ahead_obs[0][0] / max(v_avg, 0.8), 0.35, 2.2))
+                    if all(abs(t_obs1 - t0) > 0.15 for t0 in active_t_samples):
+                        active_t_samples.append(round(t_obs1, 2))
+
+                for T in active_t_samples:
+                    t_plan = np.arange(0.0, T + 1e-6, self.dt)
                     lon_poly = QuarticPolynomial(0.0, v_start, 0.0, v_T, 0.0, T)
                     s_plan = lon_poly.calc_point(t_plan)
                     v_plan = np.maximum(0.8, lon_poly.calc_first_derivative(t_plan))
@@ -230,21 +250,21 @@ class FrenetTrajectoryPlanner:
                         lat_profiles.append((d_hold, j_d))
 
                         if abs(d_T) > 0.05 and len(t_full) > len(t_plan):
-                            T_ret = 0.70
-                            d_end_list = [0.0, -0.25, 0.25, -0.48, 0.48] if len(obs_list) >= 2 else [0.0]
                             for d_end in d_end_list:
+                                if abs(d_end - d_T) < 0.05:
+                                    continue
                                 for T_hold in t_holds:
                                     t_ret_start = T + T_hold
                                     mask_1 = t_full <= T
                                     mask_h = (t_full > T) & (t_full <= t_ret_start)
-                                    mask_2 = (t_full > t_ret_start) & (t_full <= t_ret_start + T_ret)
+                                    mask_2 = (t_full > t_ret_start) & (t_full <= t_ret_start + t_ret)
                                     t1 = t_full[mask_1]
                                     t2 = t_full[mask_2] - t_ret_start
                                     n_hold = int(np.sum(mask_h))
                                     n_after = len(t_full) - len(t1) - n_hold - len(t2)
                                     if n_after < 0 or len(t2) == 0:
                                         continue
-                                    p2 = QuinticPolynomial(d_T, 0.0, 0.0, d_end, 0.0, 0.0, T_ret)
+                                    p2 = QuinticPolynomial(d_T, 0.0, 0.0, d_end, 0.0, 0.0, t_ret)
                                     d_ret = np.concatenate([
                                         lat_poly.calc_point(t1),
                                         np.full(n_hold, d_T),
@@ -264,8 +284,7 @@ class FrenetTrajectoryPlanner:
                             if np.any(d_full > upper_d) or np.any(d_full < lower_d):
                                 continue
 
-
-                            # Stage 2: Multi-Obstacle Collision Check in (s, d) with temporal propagation
+                            # Stage 2: Multi-Obstacle Elliptical Collision Check in (s, d) with temporal propagation
                             collided = False
                             min_clearances = []
                             for (ds0, dc0, dl0, dr0, ovs, ovd, hlen, hwid, r_obs) in obs_list:
@@ -276,7 +295,7 @@ class FrenetTrajectoryPlanner:
 
                                 safe_s = hlen + 0.5 * self.car_width + obs_m
                                 safe_d = hwid + 0.5 * self.car_width + obs_m
-                                if np.any((ds_diff < safe_s) & (dd_diff < safe_d)):
+                                if np.any((ds_diff / safe_s) ** 2 + (dd_diff / safe_d) ** 2 < 1.0):
                                     collided = True
                                     break
 
@@ -306,12 +325,30 @@ class FrenetTrajectoryPlanner:
                             v_curve_cap = np.sqrt(self.a_lat_max / np.maximum(np.abs(kappa), 1e-3))
                             v_cmd = np.minimum(np.minimum(v_full, gb_vx * v_scale), v_curve_cap)
 
+                            # Multi-obstacle / tight-clearance speed cap + backward braking feasibility
+                            min_clear = min(min_clearances) if min_clearances else 9.9
+                            if n_obs >= 2:
+                                cap_v = 3.2 if (p_idx > 0 or min_clear < 0.28) else 3.8
+                                in_zone = (s_rel >= max(0.0, min_ds_obs - 2.0)) & (s_rel <= max_ds_obs + 1.0)
+                                v_cmd = np.where(in_zone, np.minimum(v_cmd, cap_v), v_cmd)
+                            elif n_obs == 1 and (min_clear < 0.28 or abs(d_T - cur_d) > 0.45):
+                                in_zone = (s_rel >= max(0.0, min_ds_obs - 1.2)) & (s_rel <= min_ds_obs + 0.8)
+                                v_cmd = np.where(in_zone, np.minimum(v_cmd, 4.4), v_cmd)
+
+                            for idx_v in range(len(v_cmd) - 2, -1, -1):
+                                v_cmd[idx_v] = min(
+                                    v_cmd[idx_v],
+                                    math.sqrt(v_cmd[idx_v + 1] ** 2 + 2.0 * 3.0 * float(ds_cart[idx_v])),
+                                )
+
                             # Multi-Objective Cost Function
                             c_jerk = float(np.sum(j_d_prof**2) * self.dt + np.sum(j_s**2) * self.dt) * 0.01
                             c_lat = self.k_j * c_jerk + self.k_t * T + self.k_d * (d_T ** 2)
                             c_lon = (v_ref - v_T) ** 2
                             c_safety = self.w_o * sum(np.exp(-2.5 * c) for c in min_clearances) if min_clearances else 0.0
                             c_consist = self.w_c * ((d_T - self.prev_d_T) ** 2)
+                            if min_ds_obs < 3.5 and abs(self.prev_d_T) > 0.25 and (d_T * self.prev_d_T < 0.0):
+                                c_consist += 12.0
                             c_time = self.w_time * float(np.sum(ds_cart / np.maximum(v_cmd, 0.5)))
 
                             total_cost = self.k_lat * c_lat + self.k_lon * c_lon + c_safety + c_consist + c_time
@@ -331,12 +368,161 @@ class FrenetTrajectoryPlanner:
                                 }
             if best_cand is not None:
                 break
+
+        if best_cand is not None:
+            if min_ds_obs < 2.5 and abs(self.prev_d_T) > 0.25 and best_cand["d_T"] * self.prev_d_T < 0.0:
+                cand3 = self._plan_chicane_fallback(
+                    cur_s, cur_d, gb_wpnts, gb_max_s, gb_max_idx, obs_list, converter
+                )
+                if cand3 is not None and cand3["d_T"] * self.prev_d_T > 0.0:
+                    best_cand = cand3
+            self.prev_d_T = best_cand["d_T"]
+            return self._resample_uniform(best_cand, gb_max_s)
+
+        # Pass 3: ultra-fast obstacle-guided PCHIP chicane fallback when fixed-T quintics find no path
+        best_cand = self._plan_chicane_fallback(
+            cur_s, cur_d, gb_wpnts, gb_max_s, gb_max_idx, obs_list, converter
+        )
         if best_cand is not None:
             self.prev_d_T = best_cand["d_T"]
             return self._resample_uniform(best_cand, gb_max_s)
 
         # No collision-free avoidance trajectory found: return None so state_machine enters TRAILING safely
         return None
+
+    def _plan_chicane_fallback(
+        self,
+        cur_s: float,
+        cur_d: float,
+        gb_wpnts: List[Any],
+        gb_max_s: float,
+        gb_max_idx: int,
+        obs_list: List[tuple],
+        converter: Any,
+    ) -> Optional[dict]:
+        """Obstacle-guided PCHIP d(s) fallback for tight mandatory S-chicanes."""
+        wpnt_dist = gb_wpnts[1].s_m - gb_wpnts[0].s_m
+        ahead = [o for o in obs_list if 0.05 < o[0] < self.horizon_dist][:3]
+        if not ahead:
+            return None
+
+        wall_m, obs_m = 0.04, 0.04
+        half_car_m = 0.5 * self.car_width + wall_m
+
+        side_opts = []
+        for o in ahead:
+            ds0, _, dl0, dr0, _, _, _, _, _ = o
+            idx = int(((cur_s + ds0) % gb_max_s) / wpnt_dist) % gb_max_idx
+            tb_l = gb_wpnts[idx].d_left
+            tb_r = gb_wpnts[idx].d_right
+            opts = []
+            lo_l = dl0 + 0.5 * self.car_width + obs_m
+            hi_l = tb_l - half_car_m
+            if hi_l >= lo_l - 0.03:
+                mid_l = 0.5 * (lo_l + hi_l)
+                d_l = min(mid_l, lo_l + 0.25) if hi_l >= lo_l else hi_l
+                opts.append(float(np.clip(d_l, min(lo_l, hi_l), max(lo_l, hi_l))))
+            lo_r = -tb_r + half_car_m
+            hi_r = dr0 - 0.5 * self.car_width - obs_m
+            if hi_r >= lo_r - 0.03:
+                mid_r = 0.5 * (lo_r + hi_r)
+                d_r = max(mid_r, hi_r - 0.25) if hi_r >= lo_r else lo_r
+                opts.append(float(np.clip(d_r, min(lo_r, hi_r), max(lo_r, hi_r))))
+            if not opts:
+                opts.append(hi_l if (tb_l - dl0) >= (tb_r + dr0) else lo_r)
+            side_opts.append(opts)
+
+        s_rel = np.arange(0.0, self.horizon_dist + 1e-6, 0.15)
+        s_abs = (cur_s + s_rel) % gb_max_s
+        gb_idxs = (s_abs / wpnt_dist).astype(int) % gb_max_idx
+        gb_vx = np.array([gb_wpnts[idx].vx_mps for idx in gb_idxs])
+        tb_left = np.array([gb_wpnts[idx].d_left for idx in gb_idxs])
+        tb_right = np.array([gb_wpnts[idx].d_right for idx in gb_idxs])
+        upper_d = tb_left - half_car_m
+        lower_d = -tb_right + half_car_m
+
+        best = None
+        best_cost = float("inf")
+        for combo in itertools.product(*side_opts):
+            pts_s = [0.0]
+            pts_d = [float(np.clip(cur_d, lower_d[0], upper_d[0]))]
+            for o, d_pass in zip(ahead, combo):
+                if o[0] - pts_s[-1] < 0.12:
+                    continue
+                pts_s.append(float(o[0]))
+                pts_d.append(float(d_pass))
+            s_ret = min(self.horizon_dist, pts_s[-1] + 1.5)
+            if s_ret > pts_s[-1] + 0.3:
+                idx_ret = int(((cur_s + s_ret) % gb_max_s) / wpnt_dist) % gb_max_idx
+                d_ret = float(np.clip(
+                    0.0,
+                    -gb_wpnts[idx_ret].d_right + half_car_m,
+                    gb_wpnts[idx_ret].d_left - half_car_m,
+                ))
+                pts_s.append(s_ret)
+                pts_d.append(d_ret)
+            if pts_s[-1] < self.horizon_dist - 0.1:
+                pts_s.append(self.horizon_dist)
+                pts_d.append(pts_d[-1])
+
+            f_d = PchipInterpolator(np.array(pts_s), np.array(pts_d))
+            d_full = np.clip(f_d(s_rel), lower_d, upper_d)
+
+            collided = False
+            min_clear = 9.9
+            for (ds0, dc0, _, _, _, _, hlen, hwid, r_obs) in obs_list:
+                skip0 = (0.0 <= ds0 <= 0.25 and len(d_full) > 1 and abs(d_full[1] - dc0) > abs(d_full[0] - dc0))
+                s_chk = s_rel[1:] if skip0 else s_rel
+                d_chk = d_full[1:] if skip0 else d_full
+                ds_diff = np.abs(s_chk - ds0)
+                dd_diff = np.abs(d_chk - dc0)
+                safe_s = hlen + 0.5 * self.car_width + obs_m
+                safe_d = hwid + 0.5 * self.car_width + obs_m
+                if np.any((ds_diff / safe_s) ** 2 + (dd_diff / safe_d) ** 2 < 1.0):
+                    collided = True
+                    break
+                min_clear = min(min_clear, float(np.min(np.hypot(ds_diff, dd_diff))) - r_obs - 0.5 * self.car_width)
+            if collided:
+                continue
+
+            xy = converter.get_cartesian(s_abs, d_full)
+            x_arr, y_arr = xy[0], xy[1]
+            dx, dy = np.gradient(x_arr), np.gradient(y_arr)
+            ds_cart = np.maximum(np.hypot(dx, dy), 1e-4)
+            psi = np.arctan2(dy, dx)
+            kappa = np.gradient(np.unwrap(psi)) / ds_cart
+            max_k = float(np.max(np.abs(kappa)))
+            if max_k > 2.85:
+                continue
+
+            v_curve_cap = np.sqrt(self.a_lat_max / np.maximum(np.abs(kappa), 1e-3))
+            v_cap = 2.35 if max_k < 1.8 else 2.0
+            v_cmd = np.minimum(np.minimum(gb_vx * 0.60, v_cap), v_curve_cap)
+            for idx_v in range(len(v_cmd) - 2, -1, -1):
+                v_cmd[idx_v] = min(
+                    v_cmd[idx_v],
+                    math.sqrt(v_cmd[idx_v + 1] ** 2 + 2.0 * 3.0 * float(ds_cart[idx_v])),
+                )
+
+            d_T_cand = float(pts_d[1]) if len(pts_d) > 1 else float(pts_d[0])
+            side_pen = 0.0
+            if abs(self.prev_d_T) > 0.25 and d_T_cand * self.prev_d_T < 0.0:
+                side_pen = 10.0 if ahead[0][0] < 2.5 else 1.5
+            cost = max_k + 2.0 * math.exp(-2.5 * max(0.01, min_clear)) + side_pen
+            if cost < best_cost:
+                best_cost = cost
+                best = {
+                    "s": s_abs,
+                    "d": d_full,
+                    "x": x_arr,
+                    "y": y_arr,
+                    "psi": psi,
+                    "kappa": kappa,
+                    "vx": v_cmd,
+                    "d_T": d_T_cand,
+                    "T": 0.65,
+                }
+        return best
 
     def _resample_uniform(self, cand: dict, gb_max_s: float, step: float = 0.1) -> dict:
         """Resample trajectory to ~0.1m spatial spacing for state_machine & PP compatibility."""
