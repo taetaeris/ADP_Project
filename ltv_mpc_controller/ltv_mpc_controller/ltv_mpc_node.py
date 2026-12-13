@@ -187,6 +187,7 @@ class LTVMPC(Node):
         self.i_ey = 0.0
         self.compute_ema = 0.0
         self.t_start = None          # set on the first control cycle and on every pose jump
+        self.hold_since = None  # 김도형 — __init__ 함수의 출발 대기 타이머 분리
         self.t_obs = None            # time of the last non-empty /perception/obstacles message
         self.gb = None
         self.sm_state = ''
@@ -498,6 +499,8 @@ class LTVMPC(Node):
         # the car down at rest). A pf correction while driving also jumps the pose; restarting then cut
         # the speed from 4.6 to 2.2 m/s at once and the car swerved into the wall (tested).
         # loop 함수 내 정지 상태 soft_start 시작 시점 보정은 강민석 수정
+        if self.hold_since is None or (jumped and v < 0.5):  # 김도형 — loop 함수의 최초 출발 및 저속 위치 재설정 확인
+            self.hold_since = now  # 김도형 — 대기 시작 시각 기록
         if (jumped and v < 0.5) or self.t_start is None or v < 0.15:  # 강민석
             self.t_start = now
         if jumped:
@@ -586,8 +589,8 @@ class LTVMPC(Node):
             if cap < 15.0 and speed > cap:
                 speed = cap
                 status += '+soft_start'
-        if (P['start_hold'] > 0.0 and self.t_start is not None and now - self.t_start < P['start_hold']
-                and (self.t_obs is None or self.t_obs < self.t_start)):
+        if (P['start_hold'] > 0.0 and self.hold_since is not None and now - self.hold_since < P['start_hold']  # 김도형 — 독립 타이머로 대기 시간 확인
+                and (self.t_obs is None or self.t_obs < self.hold_since)):  # 김도형 — 대기 시작 이후 장애물 검출 여부 확인
             speed = 0.0
             status += '+start_hold'
         if guard:
