@@ -700,7 +700,18 @@ class StaticDynamic(Node):
                     distance_obstacle_car = self.calc_distance_obs_car(
                         tracked_obstacle, car_s_copy)
 
-                    if (tracked_obstacle.staticFlag and self.noMemoryMode):
+                    # Once the whole vehicle has passed an unmatched static  # 김도형
+                    # track, let it expire even outside the scanner's view.  # 김도형
+                    # A new match still refreshes the normal TTL. Obstacles  # 김도형
+                    # ahead (including those across s=0) retain normal memory.  # 김도형
+                    if tracked_obstacle.staticFlag and self._passed_static(tracked_obstacle, car_s_copy):  # 김도형
+                        tracked_obstacle.isVisible = False  # 김도형
+                        tracked_obstacle.ttl -= 1  # 김도형
+                        if tracked_obstacle.ttl == 0:  # 김도형
+                            self.get_logger().info(  # 김도형
+                                f"[PASSED] id={tracked_obstacle.id} s={tracked_obstacle.mean[0]:.3f} "  # 김도형
+                                f"car_s={car_s_copy:.2f} ttl=0")  # 김도형
+                    elif (tracked_obstacle.staticFlag and self.noMemoryMode):  # 김도형
                         tracked_obstacle.ttl -= 1
                     # --- if obstacle is near enough check if we can see it ---
                     elif (distance_obstacle_car < self.dist_deletion and tracked_obstacle.staticFlag):
@@ -900,6 +911,14 @@ class StaticDynamic(Node):
         self.opponent_obstacle.size = tracked_obstacle.size
         self.opponent_obstacle.avg_vs = 0
         self.opponent_obstacle.vs_list = []
+
+    def _passed_static(self, obstacle: ObstacleSD, car_s: float) -> bool:  # 김도형
+        # Require both last observation and track mean to be well behind.  # 김도형
+        length = self.track_length  # 김도형
+        if not math.isfinite(length) or length <= 0:  # 김도형
+            return False  # 김도형
+        return all(normalize_s(s - car_s, length) < -0.75  # 김도형
+                   for s in (obstacle.mean[0], obstacle.measurments_s[-1]))  # 김도형
 
     def check_in_front(self, tracked_obstacle: ObstacleSD, car_s: float) -> bool:
         """Check if tracked_obstacle is indeed in front of the current s of the car.

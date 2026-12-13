@@ -225,25 +225,79 @@ double PP_Controller::trailing_controller(double global_speed) {
   return trailing_command_;
 }
 
+
 std::pair<PP_Controller::Vec2,double>
 PP_Controller::calc_L1_point(double lateral_error) {
+
   idx_nearest_wp_ = nearest_waypoint({pose_[0], pose_[1]}, wp_);
   if (idx_nearest_wp_ < 0) idx_nearest_wp_ = 0;
 
+  // 기존 평균 곡률 계산 유지  // 김도형
   if ((int)wp_.size() - idx_nearest_wp_ > 2) {
-    // 평균 곡률
-    double sum=0.0; int cnt=0;
-    for (int i=idx_nearest_wp_; i<(int)wp_.size(); ++i) { sum += std::abs(wp_[i][5]); ++cnt; }
-    curvature_waypoints_ = (cnt>0) ? (sum/cnt) : 0.0;
+    double sum = 0.0;  // 김도형
+    int cnt = 0;  // 김도형
+
+    for (int i = idx_nearest_wp_; i < (int)wp_.size(); ++i) {  // 김도형
+      sum += std::abs(wp_[i][5]);  // 김도형
+      ++cnt;  // 김도형
+    }  // 김도형
+
+    curvature_waypoints_ = (cnt > 0) ? sum / cnt : 0.0;  // 김도형
   }
 
-  double L1_distance = q_l1 + speed_now_ * m_l1;
-  const double lower_bound = std::max(t_clip_min, std::sqrt(2.0)*std::abs(lateral_error));
+  // 1. 기존 속도 기반 Lookahead  // 김도형
+  double base_ld = q_l1 + speed_now_ * m_l1;  // 김도형
+
+  // 2. 전방 20개 웨이포인트의 평균 곡률  // 김도형
+  double curvature_sum = 0.0;  // 김도형
+  int count = 0;  // 김도형
+
+  int end_idx = std::min(  // 김도형
+      idx_nearest_wp_ + 20,  // 김도형
+      static_cast<int>(wp_.size())  // 김도형
+  );  // 김도형
+
+  for (int i = idx_nearest_wp_; i < end_idx; ++i) {  // 김도형
+    curvature_sum += std::abs(wp_[i][5]);  // 김도형
+    ++count;  // 김도형
+  }  // 김도형
+
+  double curvature_ahead =  // 김도형
+      (count > 0) ? curvature_sum / count : 0.0;  // 김도형
+
+  // 3. 곡률 기반 Adaptive Lookahead  // 김도형
+  const double k_curvature = 3.0;  // 김도형
+
+  double L1_distance =  // 김도형
+      base_ld / (1.0 + k_curvature * curvature_ahead);  // 김도형
+
+  // 4. 기존 Lookahead 안전 제한 유지  // 김도형
+  // 저속 회피 시 짧은 진입 곡선을 건너뛰지 않도록 실제 회피선 기준으로 추종한다.  // 김도형
+  if (wp_.empty()) return {Vec2{pose_[0],pose_[1]}, t_clip_min};  // 김도형
+  const auto& nearest = wp_[idx_nearest_wp_];  // 김도형
+  const double recovery = (state_ == "StateType.OVERTAKE" && nearest[2] > 0.0)  // 김도형
+      ? clip((2.8 - nearest[2]) / .7, 0.0, 1.0) * clip((2.1 - speed_now_) / .9, 0.0, 1.0)  // 김도형
+      : 0.0;  // 김도형
+  const double path_error = std::hypot(nearest[0] - pose_[0], nearest[1] - pose_[1]);  // 김도형
+  const double lower_bound = std::max(  // 김도형
+      t_clip_min - recovery * std::max(0., t_clip_min - .45),  // 김도형
+      std::sqrt(2.0) * ((1.-recovery)*std::abs(lateral_error) + recovery*path_error)  // 김도형
+  );  // 김도형
+
   L1_distance = clip(L1_distance, lower_bound, t_clip_max);
 
-  Vec2 L1_point = waypoint_at_distance_before_car(L1_distance, wp_, idx_nearest_wp_);
+  // 5. 목표점 선택  // 김도형
+  Vec2 L1_point = waypoint_at_distance_before_car(  // 김도형
+      L1_distance, wp_, idx_nearest_wp_  // 김도형
+  );  // 김도형
+
+  if (recovery > 0.) {  // 김도형
+    const double chord = std::hypot(L1_point[0] - pose_[0], L1_point[1] - pose_[1]);  // 김도형
+    L1_distance += recovery * (std::max(.35, chord) - L1_distance);  // 김도형
+  }  // 김도형
   return {L1_point, L1_distance};
 }
+
 
 double PP_Controller::calc_steering_angle(const Vec2& L1_point,
                                           double L1_distance,

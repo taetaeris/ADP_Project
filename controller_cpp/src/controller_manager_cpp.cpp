@@ -1,3 +1,4 @@
+#include "predict.hpp"  // 김도형
 // src/controller_manager.cpp
 #include <chrono>
 #include <memory>
@@ -72,6 +73,11 @@ public:
     mode_     = this->get_parameter("mode").as_string();        // "MAP" | "PP" | "FTG"
     mapping_  = this->get_parameter("mapping").as_bool();
 
+    predictive_ = mode_ == "MPC";  // 김도형 — MPC 모드 선택
+    if (predictive_) {  // 김도형
+      mode_ = "PP";  // 김도형 — 기본 속도와 대체 조향에 PP 사용
+      RCLCPP_INFO(get_logger(), "MPC enabled: predictive steering with PP speed and fallback");  // 김도형
+    }  // 김도형
     rate_hz_ = 40.0;
     state_ = "GB_TRACK";
 
@@ -261,6 +267,7 @@ private:
         "/sensors/imu/raw", 10, std::bind(&Controller::imu_cb, this, std::placeholders::_1));
     acc_now_.assign(10, 0.0);
 
+    wheel_m_ = wheelbase;  // 김도형 — 차량 설정에서 축간거리 전달
     pp_controller_ = std::make_unique<PP_Controller>(
       l1_params_["t_clip_min"].as<double>(),
       l1_params_["t_clip_max"].as<double>(),
@@ -604,7 +611,28 @@ private:
     if (mode_ == "MAP" && map_controller_) {
       std::tie(speed, steer) = map_cycle_();
     } else if (mode_ == "PP" && pp_controller_) {
-      std::tie(speed, steer) = pp_cycle_();
+      if (predictive_ && waypoint_array_in_map_.empty()) {  // 김도형 — 경로가 비었으면 정지 명령 유지
+        last_cmd_ = 0;  // 김도형
+      } else {  // 김도형
+        std::tie(speed, steer) = pp_cycle_();  // 김도형
+        if (predictive_) {  // 김도형
+          if (speed > 0 && state_ != "TRAILING" && state_ != "StateType.TRAILING" && position_in_map_) {  // 김도형
+            steer = predictive_steer(waypoint_array_in_map_, *position_in_map_,  // 김도형
+                                     speed_now_.value_or(0), wheel_m_, last_cmd_, steer);  // 김도형
+          }  // 김도형
+          if ((state_ == "GB_TRACK" || state_ == "StateType.GB_TRACK") &&  // 김도형 — 기본 경로를 추종할 때만 추가 가속 검토
+              position_in_map_ && position_in_map_frenet_ && speed_now_) {  // 김도형
+            double target = straight_speed(waypoint_array_in_map_, *position_in_map_,  // 김도형
+                (*position_in_map_frenet_)[1], steer, *speed_now_, speed);  // 김도형
+            if (target > speed) {  // 김도형
+              RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,  // 김도형
+                "MPC straight %.2f -> %.2f m/s", speed, target);  // 김도형
+              speed = target;  // 김도형
+            }  // 김도형
+          }  // 김도형
+          last_cmd_ = steer;  // 김도형 — 다음 제어 주기에 사용할 조향각 저장
+        }  // 김도형
+      }  // 김도형
     } else if (mode_ == "FTG" && ftg_controller_) {
       std::tie(speed, steer) = ftg_cycle_();
     }
@@ -681,6 +709,8 @@ private:
   double state_machine_rate_{10.0};
 
   std::string LUT_name_;
+  bool predictive_{false};  // 김도형
+  double wheel_m_{0.33}, last_cmd_{0};  // 김도형
   std::string mode_;
   bool mapping_{false};
   double rate_hz_{30.0};

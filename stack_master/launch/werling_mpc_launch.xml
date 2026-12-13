@@ -1,0 +1,9 @@
+<launch> <!-- 김도형 -->
+    <!-- Berlin simulation. dev's spliner entry point calls FrenetTrajectoryPlanner. --> <!-- 김도형 -->
+    <include file="$(find-pkg-share stack_master)/launch/head_to_head_launch.xml"> <!-- 김도형 -->
+        <arg name="racecar_version" value="SIM"/> <!-- 김도형 -->
+        <arg name="LU_table" value="SIM_linear"/> <!-- 김도형 -->
+        <arg name="ctrl_algo" value="MPC"/> <!-- 김도형 -->
+        <arg name="overtake_mode" value="spliner"/> <!-- 김도형 -->
+    </include> <!-- 김도형 -->
+</launch> <!-- 김도형 -->
