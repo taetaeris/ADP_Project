@@ -5,6 +5,9 @@
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>  // 김태연
+#include <tf2/LinearMath/Transform.h>  // 김태연
+#include <tf2/utils.h>  // 김태연
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <f110_msgs/msg/wpnt_array.hpp>
@@ -97,6 +100,17 @@ public:
       "/global_waypoints", 10, std::bind(&DetectNode::path_cb, this, _1));
     frenet_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
       "/car_state/frenet/odom", 10, std::bind(&DetectNode::frenet_cb, this, _1));
+    // DetectNode 생성자 내 pf 위치 구독 추가는 김태연 수정
+    // The map pose of the laser comes from the localisation (/car_state/pose = particle filter),
+    // not from the simulator TF map -> car_state/base_link, which is ground truth.  # 김태연
+    use_localization_pose_ = this->declare_parameter<bool>("use_localization_pose", true);  // 김태연
+    car_pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(  // 김태연
+      "/car_state/pose", 10,  // 김태연
+      [this](const geometry_msgs::msg::PoseStamped::SharedPtr m) { car_pose_ = m; });  // 김태연
+    car_odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(  // 김태연
+      "/car_state/odom", 10,  // 김태연
+      [this](const nav_msgs::msg::Odometry::SharedPtr m) {  // 김태연
+        car_vx_ = m->twist.twist.linear.x; car_wz_ = m->twist.twist.angular.z; });  // 김태연
 
     // 발행
     breakpoints_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/perception/breakpoints_markers", 5);
@@ -223,6 +237,52 @@ private:
 
     // ============================== TF 조회 (스캔 시각 우선, 실패 시 최신으로 재시도) ==============================
     std::optional<geometry_msgs::msg::TransformStamped> tr;  // 비어 있으면 downstream에서 알아서 처리
+
+    // scan_cb 함수 내 GT TF 대신 pf 위치로 map <- laser 계산은 김태연 수정
+    // map <- laser = (pf pose of base_link) * (fixed base_link -> laser mounting offset).
+    // Only the mounting offset is read from TF; the car pose is the particle-filter estimate.  # 김태연
+    if (use_localization_pose_) {  // 김태연
+      const auto pose = car_pose_;  // 김태연
+      if (!pose) {  // 김태연
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,  // 김태연
+          "[detect] waiting for /car_state/pose");  // 김태연
+        return;  // 김태연
+      }  // 김태연
+      std::string base_frame = scan_->header.frame_id;  // 김태연
+      const auto slash = base_frame.rfind('/');  // 김태연
+      base_frame = (slash == std::string::npos ? std::string("") : base_frame.substr(0, slash + 1)) + "base_link";  // 김태연
+      try {  // 김태연
+        const auto mount = tf_buffer_->lookupTransform(base_frame, scan_->header.frame_id,  // 김태연
+                                                       tf2::TimePointZero, tf2::durationFromSec(0.3));  // 김태연
+        tf2::Transform T_base_laser, T_map_base;  // 김태연
+        tf2::fromMsg(mount.transform, T_base_laser);  // 김태연
+        tf2::fromMsg(pose->pose, T_map_base);  // 김태연
+        // The pf pose belongs to an older scan (50-170 ms). Move it forward to this scan's time
+        // with the estimated speed and yaw rate, otherwise obstacles land 0.3-0.5 m off at speed.  # 김태연
+        double dt = (rclcpp::Time(scan_->header.stamp) - rclcpp::Time(pose->header.stamp)).seconds();  // 김태연
+        dt = std::clamp(dt, 0.0, 0.3);  // 김태연
+        const double yaw0 = tf2::getYaw(pose->pose.orientation);  // 김태연
+        const double yaw_mid = yaw0 + 0.5 * car_wz_ * dt;  // 김태연
+        T_map_base.setOrigin(T_map_base.getOrigin() + tf2::Vector3(car_vx_ * dt * std::cos(yaw_mid), car_vx_ * dt * std::sin(yaw_mid), 0.0));  // 김태연
+        tf2::Quaternion q; q.setRPY(0.0, 0.0, yaw0 + car_wz_ * dt);  // 김태연
+        T_map_base.setRotation(q);  // 김태연
+        geometry_msgs::msg::TransformStamped out;  // 김태연
+        out.header.frame_id = "map";  // 김태연
+        out.header.stamp = scan_->header.stamp;  // 김태연
+        out.child_frame_id = scan_->header.frame_id;  // 김태연
+        out.transform = tf2::toMsg(T_map_base * T_base_laser);  // 김태연
+        tr = out;  // 김태연
+      } catch (const tf2::TransformException &e) {  // 김태연
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,  // 김태연
+          "[detect] laser mounting offset %s <- %s not available: %s",  // 김태연
+          base_frame.c_str(), scan_->header.frame_id.c_str(), e.what());  // 김태연
+        return;  // 김태연
+      }  // 김태연
+      const auto clusters_pf = segment_laser_points_(scan_, tr);  // 김태연
+      auto obstacles_pf = fit_obstacles_pca_(clusters_pf, tr);  // 김태연
+      filter_and_publish_(obstacles_pf);  // 김태연
+      return;  // 김태연
+    }  // 김태연
 
     // 1) 스캔 시각으로 시도
     try {
@@ -536,6 +596,11 @@ private:
 
   // TF
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+  bool use_localization_pose_{true};  // 김태연
+  geometry_msgs::msg::PoseStamped::SharedPtr car_pose_;  // 김태연
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr car_pose_sub_;  // 김태연
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr car_odom_sub_;  // 김태연
+  double car_vx_{0.0}, car_wz_{0.0};  // 김태연
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
 
   // 스캔/메타
