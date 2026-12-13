@@ -102,6 +102,12 @@ class LTVMPC(Node):
             # within 1.5 s crashed. The speed cap rises from soft_start_speed by soft_start_acc.
             'soft_start_speed': 2.0, # [m/s], 0 disables
             'soft_start_acc': 3.0,   # [m/s^2]
+            # start hold: perception publishes a static obstacle 2-3 s after the lidar first sees it
+            # (measured standing still, seed 11). The start is 0.5 m before the finish line, so the
+            # car reached a cube 6 m ahead before it was published and drove into it. Wait up to
+            # start_hold s, or until an obstacle has been published. Lap time and the 3 min window
+            # start at the first finish-line crossing, so the wait costs nothing. 0 disables.
+            'start_hold': 3.0,       # [s]
             'delay_ref_compute': 0.006,  # [s] compute time already covered by 'delay'
             'q_ey': 40.0,
             'q_epsi': 8.0,
@@ -180,6 +186,7 @@ class LTVMPC(Node):
         self.i_ey = 0.0
         self.compute_ema = 0.0
         self.t_start = None          # set on the first control cycle and on every pose jump
+        self.t_obs = None            # time of the last non-empty /perception/obstacles message
         self.gb = None
         self.sm_state = ''
         self.obstacles = []
@@ -230,6 +237,8 @@ class LTVMPC(Node):
     # obs_cb 함수는 김태연 담당
     def obs_cb(self, msg):
         self.obstacles = msg.obstacles
+        if msg.obstacles:
+            self.t_obs = time.time()
 
     # _trailing_speed 함수는 김태연 담당
     def _trailing_speed(self, el, ref, s0, v):
@@ -566,6 +575,10 @@ class LTVMPC(Node):
             if cap < 15.0 and speed > cap:
                 speed = cap
                 status += '+soft_start'
+        if (P['start_hold'] > 0.0 and self.t_start is not None and now - self.t_start < P['start_hold']
+                and (self.t_obs is None or self.t_obs < self.t_start)):
+            speed = 0.0
+            status += '+start_hold'
         if guard:
             # stop accelerating, but never brake hard at speed: a 6 -> 1.5 m/s step with full steering
             # spun the car (tested)
