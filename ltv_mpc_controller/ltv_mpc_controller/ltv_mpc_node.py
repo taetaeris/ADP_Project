@@ -73,7 +73,7 @@ def wrap(a):
 class LTVMPC(Node):
     NX, NU = 4, 2
 
-    # __init__ 함수는 김태연 담당 (ref_brake, wall_clearance, trailing_gap 값 조정은 강민석 수정)
+    # __init__ 함수는 김태연 담당 (a_lat_max, ref_brake, soft_start_speed, soft_start_acc, wall_clearance, trailing_gap 값 조정은 강민석 수정)
     def __init__(self):
         super().__init__('ltv_mpc')
         p = {
@@ -87,6 +87,7 @@ class LTVMPC(Node):
             'v_switch': 7.319,
             'a_dec': 6.0,            # [m/s^2] planned braking limit; 8.6 with speed_ff made pf lose the pose in the
                                      # hard braking zones (pf: e_y 0.4-0.8 m vs 0.3-0.4 m); 6.0 was faster too
+            'a_lat_max': 8.4,        # [m/s^2] friction-circle lateral accel steering cap  # 강민석
             'delay': 0.04,           # compute + actuation delay compensated by forward prediction [s]
             # add the compute time above delay_ref_compute (moving average) to the prediction: under
             # CPU load the loop took 20-30 ms (p95) and every such run crashed at limit 0.9
@@ -96,12 +97,12 @@ class LTVMPC(Node):
             # corner 1-1.5 m/s too fast and hit the wall (pf, 1 of 3 runs). A backward pass over the
             # local path caps v so it can be reached with ref_brake. 0 disables.
             # __init__ 함수 내 ref_brake, wall_clearance, trailing_gap 조정은 강민석 수정
-            'ref_brake': 4.0,        # [m/s^2]  # 강민석
+            'ref_brake': 3.6,        # [m/s^2]  # 강민석  # 강민석
             # soft start: at start-up and after a pose jump (2D Pose Estimate) the pf pose is not yet
             # converged (errors up to 1.8 m / 0.8 rad measured against ground truth); reaching 7.5 m/s
             # within 1.5 s crashed. The speed cap rises from soft_start_speed by soft_start_acc.
-            'soft_start_speed': 2.0, # [m/s], 0 disables
-            'soft_start_acc': 3.0,   # [m/s^2]
+            'soft_start_speed': 1.8, # [m/s], 0 disables  # 강민석
+            'soft_start_acc': 1.8,   # [m/s^2]  # 강민석
             # start hold: perception publishes a static obstacle 2-3 s after the lidar first sees it
             # (measured standing still, seed 11). The start is 0.5 m before the finish line, so the
             # car reached a cube 6 m ahead before it was published and drove into it. Wait up to
@@ -412,8 +413,17 @@ class LTVMPC(Node):
         Ain = sp.eye(nz, format='csc')
         lo = np.full(nz, -np.inf)
         hi = np.full(nz, np.inf)
+        # _build_and_solve 함수 내 속도 기반 횡가속도(마찰원) 조향각 제한은 강민석 수정
+        a_lat_max = float(P_['a_lat_max'])  # 강민석
+        sv_step = float(P_['sv_max']) * dt  # 강민석
         for k in range(1, N + 1):
-            lo[nx * k + 3], hi[nx * k + 3] = -P_['steer_max'], P_['steer_max']
+            d_lim = P_['steer_max']  # 강민석
+            if a_lat_max > 0.0:  # 강민석
+                v_k = max(float(vlin[k - 1]), 1.0)  # 강민석
+                d_lim = min(d_lim, float(np.arctan(a_lat_max * L / (v_k * v_k))))  # 강민석
+            hi_k = max(d_lim, float(x0[3]) - k * sv_step + 0.01)  # 강민석
+            lo_k = min(-d_lim, float(x0[3]) + k * sv_step - 0.01)  # 강민석
+            lo[nx * k + 3], hi[nx * k + 3] = max(-P_['steer_max'], lo_k), min(P_['steer_max'], hi_k)  # 강민석
             lo[nx * k + 2] = 0.0
         a_acc = np.where(vlin > P_['v_switch'], P_['a_max'] * P_['v_switch'] / np.maximum(vlin, 1e-3), P_['a_max'])
         for k in range(N):
@@ -487,7 +497,8 @@ class LTVMPC(Node):
         # restart the soft start only for a real reset (2D Pose Estimate / teleport: the simulator sets
         # the car down at rest). A pf correction while driving also jumps the pose; restarting then cut
         # the speed from 4.6 to 2.2 m/s at once and the car swerved into the wall (tested).
-        if (jumped and v < 0.5) or self.t_start is None:
+        # loop 함수 내 정지 상태 soft_start 시작 시점 보정은 강민석 수정
+        if (jumped and v < 0.5) or self.t_start is None or v < 0.15:  # 강민석
             self.t_start = now
         if jumped:
             self.off_y = self.off_psi = 0.0

@@ -217,7 +217,9 @@ class StateMachine(Node):
     @property
     def _check_gbfree(self) -> bool:
         gb_free = True
-        horizon = self.params.gb_horizon_m  # Horizon in front of cur_s [m]
+        # _check_gbfree 함수 내 속도 비례 전방 horizon 적용은 강민석 수정
+        cur_vs = getattr(self, 'cur_vs', 0.0) or 0.0  # 강민석
+        horizon = float(np.clip(max(self.params.gb_horizon_m, 1.35 * cur_vs), self.params.gb_horizon_m, 9.0))  # 강민석
         for obs in self.obstacles:
             obs_s = obs.s_center
             gap = (obs_s - self.cur_s) % self.track_length

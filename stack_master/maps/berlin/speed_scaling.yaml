@@ -1,3 +1,3 @@
 speed_scaler:
   ros__parameters:
-    global_limit: 0.68
+    global_limit: 0.65  # 강민석

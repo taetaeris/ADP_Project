@@ -91,12 +91,13 @@ def laser_increment(previous, current):  # 김도형
 
 
 def beam_mask(predicted, observed, sigma_m):  # 김도형
+    # beam_mask 함수 내 직선 벽 오차 차단 방지 마진 조정은 강민석 수정
     # 리샘플링한 파티클의 예측보다 유난히 짧은 빔만 제외한다.  # 김도형
     sample = predicted[::max(1, len(predicted)//96)]  # 김도형
-    margin = max(0.25, 3.0*sigma_m)  # 김도형
+    margin = max(0.65, 5.0*sigma_m)  # 강민석 (기존 김도형 0.25)
     occluded = np.mean(sample > observed[None, :] + margin, axis=0) >= 0.80  # 김도형
     # 불일치가 넓게 나타나면 위치 자체가 틀렸을 수 있어 전체 스캔을 쓴다.  # 김도형
-    if occluded.mean() > 0.35:  # 김도형
+    if occluded.mean() > 0.22:  # 강민석 (기존 김도형 0.35)
         occluded.fill(False)  # 김도형
     return ~occluded  # 김도형
 
@@ -188,6 +189,7 @@ class ParticleFiler(Node):
 
         # particle poses and weights
         self.inferred_pose = None
+        self.recovery_boost = 0  # 강민석
         self.particle_indices = np.arange(self.MAX_PARTICLES)
         self.particles = np.zeros((self.MAX_PARTICLES, 3))
         self.weights = np.ones(self.MAX_PARTICLES) / float(self.MAX_PARTICLES)
@@ -443,11 +445,12 @@ class ParticleFiler(Node):
         # odomCB 함수 비정상 오돔 점프 방어 로직은 강민석 수정
         inc = laser_increment(self.last_pose, pose)  # 강민석
         step_dist = float(np.hypot(inc[0], inc[1]))  # 강민석
-        if dt > 0.25 or step_dist > 0.8 or abs(inc[2]) > 0.7:  # 강민석
+        if dt > 0.8 or step_dist > 1.2 or abs(inc[2]) > 0.9:  # 강민석
             self.get_logger().warn(  # 강민석
                 f"PF ignored abnormal odom jump (dt={dt*1000:.1f}ms, dist={step_dist:.2f}m, dh={inc[2]:.2f}rad)",  # 강민석
                 throttle_duration_sec=1.0,  # 강민석
             )  # 강민석
+            self.recovery_boost = 4  # 강민석
             self.last_pose, self.last_stamp = pose, msg.header.stamp  # 강민석
             return  # 강민석
         if dt > 0.08:  # 김도형
@@ -467,6 +470,7 @@ class ParticleFiler(Node):
         self.skipped_beams = 0  # 김도형
         # _reset_tracking 함수 no_scan_steps 초기화는 강민석 수정
         self.no_scan_steps = 0  # 강민석
+        self.recovery_boost = 0  # 강민석
 
     def _seed_laser_from_base(self):  # 김도형
         self.particles[:,0] += LASER_X*np.cos(self.particles[:,2])  # 김도형
@@ -611,9 +615,18 @@ class ParticleFiler(Node):
         proposal_dist[:,:] += self.local_deltas
         if not add_noise:  # 김도형
             return  # 김도형
-        proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=self.MAX_PARTICLES)
-        proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
-        proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
+        # motion_model 함수 내 이동량 비례 분산 및 복구 부스트는 강민석 수정
+        step_len = float(np.hypot(action[0], action[1]))  # 강민석
+        sx = max(self.MOTION_DISPERSION_X, 0.25 * step_len)  # 강민석
+        sy = max(self.MOTION_DISPERSION_Y, 0.12 * step_len)  # 강민석
+        st = self.MOTION_DISPERSION_THETA  # 강민석
+        if getattr(self, 'recovery_boost', 0) > 0:  # 강민석
+            sx = max(sx, 0.14)  # 강민석
+            sy = max(sy, 0.08)  # 강민석
+            self.recovery_boost -= 1  # 강민석
+        proposal_dist[:,0] += np.random.normal(loc=0.0, scale=sx, size=self.MAX_PARTICLES)  # 강민석
+        proposal_dist[:,1] += np.random.normal(loc=0.0, scale=sy, size=self.MAX_PARTICLES)  # 강민석
+        proposal_dist[:,2] += np.random.normal(loc=0.0, scale=st, size=self.MAX_PARTICLES)  # 강민석
 
     def sensor_model(self, proposal_dist, obs, weights):
         '''
